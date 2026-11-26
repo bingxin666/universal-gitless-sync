@@ -1,4 +1,7 @@
 import {
+  INITIALIZATION_CONTENT,
+  INITIALIZATION_MESSAGE,
+  INITIALIZATION_PATH,
   MAX_BATCH_FILES,
   MAX_FILE_BYTES,
   MAX_REQUEST_BYTES,
@@ -8,6 +11,7 @@ import {
 } from "../model";
 import type {
   Connection,
+  EmptyRemote,
   HttpResponse,
   Publication,
   RemoteChange,
@@ -46,10 +50,10 @@ import {
 /**
  * GitLab.com / self-managed adapter.
  *
- * Reads are pinned to a full commit sha and paged defensively. Writes never
- * touch the configured branch: they go to a deterministic `ugs-sync/<txn>`
- * staging branch created from the pinned head with `force: false`, and the
- * user merges through a fixed merge-request link on the configured instance.
+ * Reads are pinned to a full commit SHA and paged defensively. Ordinary uploads
+ * use a deterministic staging branch created from the pinned head, then the
+ * user merges it. The only direct write is an explicitly confirmed empty
+ * repository's fixed initialization marker.
  */
 
 /** Page size for tree paging; GitLab caps this endpoint at 100. */
@@ -59,6 +63,8 @@ const TREE_MAX_PAGES = Math.ceil(MAX_TREE_ENTRIES / TREE_PAGE_SIZE) + 2;
 /** Bounded publication scan; one extra page beyond the tree budget is enough. */
 const PUBLICATION_SCAN_PAGE_SIZE = 50;
 const BLOB_RESPONSE_LIMIT = MAX_FILE_BYTES + 64 * 1024;
+/** Smallest page that can still show emptiness: one branch fills it. */
+const BRANCH_PROOF_PAGE_SIZE = 1;
 
 export const GITLAB_STAGING_PREFIX = "ugs-sync/";
 
@@ -68,6 +74,22 @@ interface GitLabTreeEntry {
   readonly type: string;
   readonly oid: string;
   readonly size?: number;
+}
+
+/** Metadata of one project, as far as the empty-repository decision needs it. */
+interface ProjectState {
+  readonly identity: RepoIdentity;
+  /**
+   * Only a literal `true` from the forge is positive proof. GitLab derives this
+   * from `repository.empty?`, so it describes branch history, not visibility.
+   */
+  readonly emptyRepo: boolean;
+  /**
+   * The initial branch name GitLab itself records for the still-unborn
+   * repository. Never evidence that a branch exists; `null` only when the
+   * instance omits the field.
+   */
+  readonly defaultBranch: string | null;
 }
 
 function parseJsonBody(response: HttpResponse, phase: RequestPhase): unknown {
@@ -147,7 +169,7 @@ class GitlabRepository implements RemoteRepository {
   private readonly config: ProviderConfig;
   private readonly apiOrigin: string;
   private projectNumericId: string | null = null;
-  private projectIdentity: RepoIdentity | null = null;
+  private projectStateValue: ProjectState | null = null;
 
   constructor(config: ProviderConfig, transport: Transport, getAccessToken: () => Promise<string>) {
     this.config = config;
@@ -191,6 +213,7 @@ class GitlabRepository implements RemoteRepository {
     snapshot: RemoteSnapshot,
     changes: readonly RemoteChange[],
     id: string,
+    beforeSend?: () => void,
   ): Promise<Publication> {
     const transaction = assertTransactionId(id);
     if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能发布。");
@@ -230,6 +253,7 @@ class GitlabRepository implements RemoteRepository {
       body,
       contentType: "application/json",
       limit: MAX_REQUEST_BYTES,
+      beforeSend,
     }, "write");
 
     const record = asRecord(parseJsonBody(response, "write"), "提交结果");
@@ -270,6 +294,100 @@ class GitlabRepository implements RemoteRepository {
       if (error instanceof SyncError && error.code === "not-found") return false;
       throw error;
     }
+  }
+
+  /**
+   * Positive empty-state proof.
+   *
+   * Only the project metadata can prove this: `empty_repo` is exactly
+   * `repository.empty?`, i.e. the repository holds no branch history at all.
+   * A missing branch, a 404 or a null `default_branch` are all produced by
+   * repositories that do have commits and are therefore never proof.
+   *
+   * The metadata is only trusted once the branch listing independently agrees:
+   * an empty first page of `/repository/branches` is what a repository with no
+   * refs returns, while a stale `empty_repo` next to a real branch is a
+   * contradiction that must not be resolved by guessing.
+   */
+  async detectEmpty(): Promise<EmptyRemote | null> {
+    const state = await this.projectState(true);
+    if (!state.emptyRepo) return null;
+
+    const project = await this.requireProject();
+    if (!await this.proveNoBranches(project)) {
+      // The metadata said empty while refs exist: contradictory, so refuse
+      // rather than pick an interpretation that could create a stray branch.
+      throw new SyncError("protocol", "仓库状态与分支列表不一致，已停止同步。");
+    }
+
+    const branch = initialBranch(this.config.branch, state.defaultBranch);
+    return { repository: state.identity, branch };
+  }
+
+  /**
+   * The narrow first-commit exception: exactly one create action for the fixed
+   * marker at the repository root, on the target branch, with no start ref and
+   * `force: false`.
+   *
+   * GitLab defaults the start ref to this same target branch. If an unrelated
+   * tool creates that branch in the final read/write gap, GitLab may append the
+   * marker instead of creating a root commit. We never replace an existing path
+   * or rewrite history, and a non-root response is not accepted as initialization.
+   * Two plugin instances use the same create-only marker, so a competing write
+   * cannot replace it.
+   */
+  async initialize(target: EmptyRemote, beforeSend?: () => void): Promise<string> {
+    if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能初始化仓库。");
+    if (target.branch !== this.config.branch) {
+      throw new SyncError("conflict", "初始化目标分支与连接配置不一致，已停止同步。");
+    }
+
+    const expected = await this.projectState(true);
+    if (expected.identity.id !== target.repository.id) {
+      throw new SyncError("conflict", "远端仓库身份已变化，请重新绑定后再同步。");
+    }
+    if (!expected.identity.private) {
+      throw new SyncError("permission", "只允许向私有仓库发布内容。");
+    }
+    if (!expected.emptyRepo) {
+      throw new SyncError("conflict", "仓库已不再为空，请重新同步。");
+    }
+    // The refreshed metadata must still name the branch this write would create.
+    // Checking the target alone would let a changed initial branch slip through.
+    initialBranch(target.branch, expected.defaultBranch);
+
+    const project = await this.requireProject();
+    if (!await this.proveNoBranches(project)) {
+      throw new SyncError("conflict", "仓库已有分支，已停止初始化。");
+    }
+
+    const body = JSON.stringify({
+      branch: target.branch,
+      commit_message: INITIALIZATION_MESSAGE,
+      force: false,
+      actions: [
+        {
+          action: "create",
+          file_path: INITIALIZATION_PATH,
+          content: encodeBase64(encodeUtf8(INITIALIZATION_CONTENT)),
+          encoding: "base64",
+        },
+      ],
+    });
+
+    const response = await this.api.send(`${project}/repository/commits`, {
+      method: "POST",
+      body,
+      contentType: "application/json",
+      limit: MAX_REQUEST_BYTES,
+      beforeSend,
+    }, "write");
+
+    // A reported success is only accepted when the response describes a root
+    // commit with the fixed message. Anything else (including a 2xx body that
+    // cannot be read) may have written an unknown commit, so it is reported as
+    // an unknown write: the engine then checks the branch and the marker.
+    return initializationOid(parseJsonBody(response, "write"));
   }
 
   private reviewPublication(oid: string, staged: string): Publication {
@@ -326,6 +444,24 @@ class GitlabRepository implements RemoteRepository {
     }
   }
 
+  /**
+   * Whether the project holds no branch at all, proven positively.
+   *
+   * `per_page=1` is the smallest page that can still answer the question: an
+   * empty array is a complete, successful page and therefore proves the
+   * repository has no refs, while any entry disproves it. A malformed body
+   * throws; there is no third outcome, so `false` is never a guess.
+   */
+  private async proveNoBranches(project: string): Promise<boolean> {
+    const response = await this.api.send(
+      `${project}/repository/branches?per_page=${BRANCH_PROOF_PAGE_SIZE}`,
+      { accept: "application/json" },
+      "read",
+    );
+    const list = asArray(parseJsonBody(response, "read"), "分支列表");
+    return list.length === 0;
+  }
+
   private async readCommit(project: string, oid: string): Promise<Record<string, unknown> | null> {
     try {
       const response = await this.api.send(`${project}/repository/commits/${oid}`, {}, "read");
@@ -374,10 +510,17 @@ class GitlabRepository implements RemoteRepository {
   }
 
   private async identity(refresh = false): Promise<RepoIdentity> {
-    if (this.projectIdentity !== null && !refresh) return this.projectIdentity;
+    return (await this.projectState(refresh)).identity;
+  }
 
-    // Re-resolve the configured name before preview and before any upload. A
-    // numeric ID alone cannot detect name reuse, migration or visibility changes.
+  /**
+   * Reads the project metadata. The configured name is re-resolved on every
+   * refresh: a numeric ID alone cannot detect name reuse, migration or
+   * visibility changes.
+   */
+  private async projectState(refresh = false): Promise<ProjectState> {
+    if (this.projectStateValue !== null && !refresh) return this.projectStateValue;
+
     const response = await this.api.send(`/projects/${this.config.repositoryEncoded}`, {}, "read");
     const body = asRecord(parseJsonBody(response, "read"), "仓库信息");
     const id = asNumber(body["id"], "仓库 ID");
@@ -389,13 +532,21 @@ class GitlabRepository implements RemoteRepository {
     }
 
     this.projectNumericId = String(id);
-    this.projectIdentity = {
+    const identity: RepoIdentity = {
       id: this.projectNumericId,
       path: pathWithNamespace,
       private: visibility === "private",
       webUrl: webUrlFor(this.config, pathWithNamespace),
     };
-    return this.projectIdentity;
+    // `empty_repo` is a documented project field. It is read strictly: only a
+    // literal `true` counts, and a missing or malformed value is simply "not
+    // proven empty" rather than a protocol failure, so instances that never
+    // send it keep working for every non-empty repository.
+    const emptyRepo = body["empty_repo"] === true;
+    const defaultBranch = optionalBranchName(body["default_branch"]);
+    const state: ProjectState = { identity, emptyRepo, defaultBranch };
+    this.projectStateValue = state;
+    return state;
   }
 
   private async requireProject(): Promise<string> {
@@ -405,7 +556,7 @@ class GitlabRepository implements RemoteRepository {
   }
 
   private projectWebUrl(): string {
-    return this.projectIdentity?.webUrl ?? webUrlFor(this.config, this.config.repository);
+    return this.projectStateValue?.identity.webUrl ?? webUrlFor(this.config, this.config.repository);
   }
 
   private async branchHead(): Promise<string> {
@@ -497,7 +648,7 @@ function stagingBranch(transaction: string): string {
 }
 
 function commitMessage(transaction: string): string {
-  return `Universal Gitless Sync\n\n${transactionTrailer(transaction)}`;
+  return `chore(sync): apply vault changes\n\n${transactionTrailer(transaction)}`;
 }
 
 function stripPrefix(path: string, prefix: string): string | null {
@@ -505,6 +656,46 @@ function stripPrefix(path: string, prefix: string): string | null {
   if (!path.startsWith(`${prefix}/`)) return null;
   const relative = path.slice(prefix.length + 1);
   return relative.length === 0 ? null : relative;
+}
+
+/**
+ * Validates the 2xx body of the initialization write.
+ *
+ * A 2xx means the request may have been executed, so a body that is not a
+ * root commit carrying exactly the fixed message cannot be turned into a
+ * definite failure: it is an unknown write. Every field read is also forced
+ * through this path, so a malformed envelope never escapes as `protocol`.
+ */
+function initializationOid(payload: unknown): string {
+  try {
+    const record = asRecord(payload, "提交结果");
+    const oid = serverObjectId(record["id"], "提交对象");
+    const parents = asArray(record["parent_ids"], "提交父对象");
+    if (parents.length !== 0) throw unknownWrite();
+    const message = asString(record["message"], "提交消息");
+    if (message !== INITIALIZATION_MESSAGE && message !== `${INITIALIZATION_MESSAGE}\n`) throw unknownWrite();
+    return oid;
+  } catch {
+    throw unknownWrite("已收到初始化提交响应，但父提交或提交消息不符；保留恢复记录。");
+  }
+}
+
+/** A server-reported branch name, or `null` when it is absent or unusable. */
+function optionalBranchName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.trim();
+  return name.length === 0 || name.length > 255 ? null : name;
+}
+
+/** Older self-managed GitLab versions can default to master; never guess. */
+function initialBranch(requested: string, metadataDefault: string | null): string {
+  if (metadataDefault === null) {
+    throw new SyncError("conflict", "GitLab 没有给出初始分支；请先在平台上初始化仓库，再重新预览。");
+  }
+  if (requested !== metadataDefault) {
+    throw new SyncError("conflict", `初始分支是 ${metadataDefault}；请核对连接的目标分支后再初始化。`);
+  }
+  return requested;
 }
 
 /** Escapes a branch name for a GitLab path segment (slashes included). */

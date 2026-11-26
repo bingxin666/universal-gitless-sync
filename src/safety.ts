@@ -54,7 +54,7 @@ export function validateConnection(d: ConnectionDraft): Connection {
     branch.includes("@{") || branch === "@" || branch.startsWith("-") || branch.endsWith(".") ||
     branch.startsWith("refs/") || branch.split("/").some(p => !p || p.startsWith(".") || p.endsWith(".lock")) ||
     branch.startsWith("ugs-sync/")) {
-    throw new SyncError("config", "请输入已初始化的目标分支名，不要使用 refs/heads/ 或保留前缀 ugs-sync/。");
+    throw new SyncError("config", "请输入有效的目标分支名，不要使用 refs/heads/ 或保留前缀 ugs-sync/。");
   }
   const prefix = d.prefix.trim();
   if (prefix && (!isPortablePath(prefix) || prefix.split("/").some(p => p.startsWith(".")))) {

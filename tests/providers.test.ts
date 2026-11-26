@@ -687,7 +687,7 @@ describe("GitHub.com publish (CAS)", () => {
     const body = JSON.parse(transport.calls.find((c) => c.url.pathname === "/graphql")?.body ?? "{}") as {
       variables: { input: { message: { headline: string; body: string } } };
     };
-    expect(body.variables.input.message.headline).not.toContain("UGS-Transaction");
+    expect(body.variables.input.message.headline).toBe("chore(sync): apply vault changes");
     expect(body.variables.input.message.body).toBe(transactionTrailer(TXN));
   });
 
@@ -1254,7 +1254,7 @@ describe("GitLab staged publication", () => {
     expect(body.actions[0]?.encoding).toBe("base64");
     expect(decodeBase64(body.actions[0]?.content ?? "")).toEqual(new TextEncoder().encode("fresh"));
     expect(body.actions[0]?.file_path).toBe("a.md");
-    expect(hasExactTransactionTrailer(body.commit_message, TXN)).toBe(true);
+    expect(body.commit_message).toBe(`chore(sync): apply vault changes\n\n${transactionTrailer(TXN)}`);
   });
 
   it("prefixes staged action paths and emits update/delete actions from the snapshot", async () => {

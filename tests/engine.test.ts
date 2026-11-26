@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { SyncEngine, emptyState } from "../src/engine";
+import { SyncEngine, emptyState, nextBatch } from "../src/engine";
 import type { LocalVault, Pending, StateStore, SyncPlan, SyncState } from "../src/engine";
-import { SyncError } from "../src/model";
+import { INITIALIZATION_CONTENT, INITIALIZATION_PATH, MAX_BATCH_CONTENT_BYTES, MAX_BATCH_FILES, SyncError } from "../src/model";
 import type {
-  Connection, ErrorCode, Publication, RemoteChange, RemoteEntry, RemoteRepository, RemoteSnapshot, RepoIdentity,
+  Connection, EmptyRemote, ErrorCode, Publication, RemoteChange, RemoteEntry, RemoteRepository, RemoteSnapshot, RepoIdentity,
 } from "../src/model";
 import { blobOid, equalBytes } from "../src/safety";
 
@@ -91,6 +91,7 @@ class FakeRemote implements RemoteRepository {
   /** Holds every snapshot call until opened; used for the concurrency guard. */
   gate?: Promise<void>;
   onRead?: (entry: RemoteEntry) => void;
+  onPublish?: () => void;
   isAncestor?: (ancestor: string, head: string, repositoryId: string) => Promise<boolean>;
 
   constructor(options: { mode?: "direct" | "review"; head?: string; repository?: Partial<RepoIdentity> } = {}) {
@@ -121,8 +122,10 @@ class FakeRemote implements RemoteRepository {
     return bytes;
   }
 
-  async publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string): Promise<Publication> {
+  async publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void): Promise<Publication> {
+    beforeSend?.();
     this.publishes.push({ id, parent: snapshot.head, changes });
+    this.onPublish?.();
     const error = this.publishError;
     if (error !== undefined && !this.landBeforeThrow) throw error;
     const head = nextCommitOid(snapshot.head);
@@ -135,7 +138,10 @@ class FakeRemote implements RemoteRepository {
       entries.set(change.path, { path: change.path, oid, kind: "file", size: change.bytes.length });
     }
     this.commits.set(head, entries);
-    if (this.mode === "direct") this.head = head;
+    if (this.mode === "direct") {
+      this.ancestors.add(`${snapshot.head}->${head}`);
+      this.head = head;
+    }
     if (error !== undefined) throw error;
     const reported = this.mode === "review"
       ? { mode: "review" as const, oid: head, reviewUrl: REVIEW_URL }
@@ -431,6 +437,72 @@ describe("initial onboarding", () => {
   });
 });
 
+describe("bidirectional convergence and batch limits", () => {
+  it.each(["direct", "review"] as const)("brings disjoint edits from two devices together in %s mode", async mode => {
+    const remote = new FakeRemote({ mode });
+    await remote.commit(HEAD0, { "vault/A.md": "original a", "vault/B.md": "original b" });
+    const files = { "A.md": "original a", "B.md": "original b" };
+    const binding = mode === "review" ? { provider: "gitlab", baseUrl: "https://gitlab.com" } as const : {};
+    const a = harness({ remote, files, connection: binding });
+    const b = harness({ remote, files, connection: binding });
+    await a.engine.apply(await a.engine.preview());
+    await b.engine.apply(await b.engine.preview());
+    a.vault.edit("A.md", "edited on device a");
+    b.vault.edit("B.md", "edited on device b");
+
+    const first = await a.engine.apply(await a.engine.preview());
+    expect(first.uploaded).toBe(1);
+    if (mode === "review") {
+      expect(remote.head).toBe(HEAD0);
+      promote(remote, first.publication!.oid, HEAD1, HEAD0);
+      expect((await a.engine.preview()).pending).toBeUndefined();
+    }
+    const baseBeforeSecond = remote.head;
+    const second = await b.engine.apply(await b.engine.preview());
+    expect(second).toMatchObject({ pulled: 1, uploaded: 1 });
+    expect(b.vault.text("A.md")).toBe("edited on device a");
+    if (mode === "review") {
+      expect(remote.head).toBe(HEAD1);
+      promote(remote, second.publication!.oid, MERGED, baseBeforeSecond);
+    }
+    expect((await a.engine.apply(await a.engine.preview())).pulled).toBe(1);
+    expect(a.vault.text("B.md")).toBe("edited on device b");
+    for (const device of [a, b]) {
+      const plan = await device.engine.preview();
+      expect(plan.items).toEqual([]);
+      expect(plan.blocked).toEqual([]);
+      expect(plan.pending).toBeUndefined();
+    }
+    expect(remote.publishes).toHaveLength(2);
+  });
+
+  it("caps a mixed pull/push plan at the promised total, with room for both directions", async () => {
+    const remote = new FakeRemote();
+    const local: Record<string, string> = {}, files: Record<string, string> = {};
+    for (let i = 0; i < MAX_BATCH_FILES; i++) {
+      local[`local-${i}.md`] = `local ${i}`;
+      files[`vault/remote-${i}.md`] = `remote ${i}`;
+    }
+    await remote.commit(HEAD0, files);
+    const h = harness({ remote, files: local });
+    const result = await h.engine.apply(await h.engine.preview());
+    expect(result.pulled + result.uploaded).toBe(MAX_BATCH_FILES);
+    expect(result.pulled).toBeGreaterThan(0);
+    expect(result.uploaded).toBeGreaterThan(0);
+    expect(result.more).toBe(MAX_BATCH_FILES);
+  });
+
+  it("does not select two uploads that fit JSON but exceed the raw content budget", async () => {
+    const h = harness({ files: { "A.pdf": "a".repeat(3_120_000), "B.pdf": "b".repeat(3_120_000) } });
+    const plan = await h.engine.preview();
+    expect(plan.items).toHaveLength(2);
+    const batch = nextBatch(plan, "vault", false);
+    expect(batch.pushes).toHaveLength(1);
+    expect(batch.pushes.reduce((sum, item) => sum + item.size, 0)).toBeLessThanOrEqual(MAX_BATCH_CONTENT_BYTES);
+    expect((await h.engine.apply(plan)).more).toBe(1);
+  });
+});
+
 describe("divergence and deletions", () => {
   it("refuses to pick a winner when the same note changed on both sides", async () => {
     const base = await blobFixture("v1");
@@ -542,6 +614,172 @@ describe("divergence and deletions", () => {
   });
 });
 
+describe("first connection to a remote with no branch", () => {
+  class BlankRemote extends FakeRemote {
+    empty = true;
+    initializeCalls = 0;
+    lostResponse = false;
+    failBeforeLanding = false;
+    extraContent = false;
+    onInitialize?: () => void;
+    override async snapshot(oid?: string): Promise<RemoteSnapshot> {
+      if (this.empty && oid === undefined) throw new SyncError("not-found", "unborn branch");
+      return super.snapshot(oid);
+    }
+    async detectEmpty(): Promise<EmptyRemote | null> {
+      return this.empty ? { repository: { ...this.repository }, branch: "main" } : null;
+    }
+    async initialize(target: EmptyRemote, beforeSend?: () => void): Promise<string> {
+      this.onInitialize?.();
+      beforeSend?.();
+      this.initializeCalls++;
+      if (this.failBeforeLanding) throw new SyncError("unknown-write", "send failed");
+      if (!this.empty || target.repository.id !== this.repository.id) throw new SyncError("conflict", "changed");
+      const files: Record<string, string> = { [INITIALIZATION_PATH]: INITIALIZATION_CONTENT };
+      if (this.extraContent) files["vault/Other.md"] = "unexpected";
+      await this.commit(HEAD0, files);
+      this.empty = false;
+      if (this.lostResponse) throw new SyncError("unknown-write", "lost response");
+      return HEAD0;
+    }
+  }
+
+  async function inspect(engine: SyncEngine): Promise<{ target: EmptyRemote; retry: boolean }> {
+    const result = await engine.previewConnection();
+    if (result.kind !== "empty") throw new Error("expected an empty target");
+    return result;
+  }
+
+  it.each(["direct", "review"] as const)("initializes the empty repository in %s mode without sending any note bytes", async mode => {
+    const remote = new BlankRemote({ mode });
+    const h = harness({ remote, files: { "Notes/Local.md": "do not send until ordinary sync" },
+      connection: mode === "review" ? { provider: "gitlab", baseUrl: "https://gitlab.com", prefix: "" } : { prefix: "" } });
+    const { target } = await inspect(h.engine);
+    expect(remote.initializeCalls).toBe(0);
+    expect(remote.publishes).toHaveLength(0);
+    const plan = await h.engine.initializeEmpty(target);
+    expect([...plan.snapshot.entries.keys()]).toEqual([INITIALIZATION_PATH]);
+    expect(actions(plan)).toEqual(["push:Notes/Local.md"]);
+    expect(plan.initial).toBe(true);
+    expect(h.vault.writeLog).toHaveLength(0);
+    expect(h.store.state.initialization?.repositoryId).toBe(REPO.id);
+    const result = await h.engine.apply(plan);
+    expect(result.uploaded).toBe(1);
+    expect(result.publication?.mode).toBe(mode);
+    expect(h.store.state.initialization).toBeUndefined();
+    if (mode === "review") expect(remote.head).toBe(HEAD0);
+  });
+
+  it("never interprets a missing branch without affirmative proof as an empty repository", async () => {
+    const remote = new BlankRemote();
+    remote.detectEmpty = async () => null;
+    const h = harness({ remote });
+    await expectSyncError(h.engine.previewConnection(), "not-found");
+    expect(remote.initializeCalls).toBe(0);
+  });
+
+  it.each(["read", "public", "previously-bound"])("refuses the unsafe %s case without writing", async mode => {
+    const remote = new BlankRemote({ repository: { private: mode !== "public" } });
+    const h = harness({ remote, store: new MemoryStore(mode === "previously-bound" ? noteState({}) : emptyState()),
+      connection: { access: mode === "read" ? "read" : "write" } });
+    await expectSyncError(h.engine.previewConnection(), mode === "previously-bound" ? "not-found" : "permission");
+    expect(remote.initializeCalls).toBe(0);
+  });
+
+  it("refuses a stale or reconstructed confirmation and never writes into a recreated repository", async () => {
+    const remote = new BlankRemote();
+    const h = harness({ remote });
+    const original = await inspect(h.engine);
+    const current = await inspect(h.engine);
+    await expectSyncError(h.engine.initializeEmpty(original.target), "conflict");
+    await expectSyncError(h.engine.initializeEmpty({ ...current.target }), "conflict");
+    remote.repository = { ...REPO, id: "43" };
+    await expectSyncError(h.engine.initializeEmpty(current.target), "conflict");
+    expect(remote.initializeCalls).toBe(0);
+    expect(h.store.state.initialization).toBeUndefined();
+  });
+
+  it("allows only one seed when two devices confirmed the same empty repository", async () => {
+    const remote = new BlankRemote();
+    const a = harness({ remote, files: { "Same.md": "a" } });
+    const b = harness({ remote, files: { "Same.md": "b" } });
+    const first = await inspect(a.engine);
+    const second = await inspect(b.engine);
+    const plan = await a.engine.initializeEmpty(first.target);
+    await a.engine.apply(plan);
+    await expectSyncError(b.engine.initializeEmpty(second.target), "conflict");
+    const fresh = await b.engine.previewConnection();
+    expect(fresh.kind).toBe("sync");
+    if (fresh.kind === "sync") expect(fresh.plan.blocked.map(item => item.path)).toEqual(["Same.md"]);
+    expect(b.vault.text("Same.md")).toBe("b");
+    expect(remote.initializeCalls).toBe(1);
+  });
+
+  it("retains the intent after lost response and reconciles an existing branch without resending", async () => {
+    const remote = new BlankRemote();
+    remote.lostResponse = true;
+    const h = harness({ remote });
+    const { target } = await inspect(h.engine);
+    await expectSyncError(h.engine.initializeEmpty(target), "unknown-write");
+    const restarted = h.restart();
+    const recovery = await restarted.previewConnection();
+    expect(recovery.kind).toBe("sync");
+    expect(h.store.state.initialization?.repositoryId).toBe(REPO.id);
+    expect(recovery.kind === "sync" && recovery.plan.initial).toBe(true);
+    if (recovery.kind === "sync") await restarted.apply(recovery.plan);
+    expect(h.store.state.initialization).toBeUndefined();
+    expect(remote.initializeCalls).toBe(1);
+    expect(remote.publishes).toHaveLength(0);
+  });
+
+  it("asks again if a lost send still leaves a proven empty repository", async () => {
+    const remote = new BlankRemote();
+    remote.failBeforeLanding = true;
+    const h = harness({ remote });
+    const { target } = await inspect(h.engine);
+    await expectSyncError(h.engine.initializeEmpty(target), "unknown-write");
+    const restarted = h.restart();
+    const recovery = await inspect(restarted);
+    expect(recovery.retry).toBe(true);
+    expect(remote.initializeCalls).toBe(1);
+    remote.failBeforeLanding = false;
+    await restarted.initializeEmpty(recovery.target);
+    expect(remote.initializeCalls).toBe(2);
+  });
+
+  it("retains the journal when the accepted seed is not exactly the expected marker tree", async () => {
+    const remote = new BlankRemote();
+    remote.extraContent = true;
+    const h = harness({ remote });
+    const { target } = await inspect(h.engine);
+    await expectSyncError(h.engine.initializeEmpty(target), "unknown-write");
+    expect(h.store.state.initialization?.repositoryId).toBe(REPO.id);
+    expect(h.vault.writeLog).toHaveLength(0);
+  });
+
+  it("checks foreground state again after the adapter finishes network preflight", async () => {
+    const remote = new BlankRemote();
+    const h = harness({ remote });
+    const { target } = await inspect(h.engine);
+    let hidden = false;
+    remote.onInitialize = () => { hidden = true; };
+    await expectSyncError(h.engine.initializeEmpty(target, () => hidden), "cancelled");
+    expect(remote.initializeCalls).toBe(0);
+    expect(h.store.state.initialization).toBeUndefined();
+  });
+
+  it("journals before initialization and does not send after becoming suspended", async () => {
+    const remote = new BlankRemote();
+    const h = harness({ remote });
+    const { target } = await inspect(h.engine);
+    let hidden = false;
+    h.store.onNextSave = () => { hidden = true; };
+    await expectSyncError(h.engine.initializeEmpty(target, () => hidden), "cancelled");
+    expect(remote.initializeCalls).toBe(0);
+    expect(h.store.state.initialization).toBeUndefined();
+  });
+});
+
 describe("guarded local edits during a run", () => {
   it("keeps a mid-run local edit when the vault refuses the guarded write", async () => {
     const remote = new FakeRemote();
@@ -589,6 +827,54 @@ describe("guarded local edits during a run", () => {
     expect(ctx.remote.publishes).toHaveLength(0);
     expect(ctx.store.state.pending).toBeUndefined();
     expect(ctx.vault.text("Notes/Log.md")).toBe("edited during sync");
+  });
+
+  it("commits one immutable saved snapshot if editing continues while the upload is in flight", async () => {
+    const h = await pushSetup();
+    const plan = await h.engine.preview();
+    h.remote.onPublish = () => h.vault.edit("Notes/Log.md", "typed after upload started");
+    const result = await h.engine.apply(plan);
+    expect(result.uploaded).toBe(1);
+    expect(h.remote.publishes).toHaveLength(1);
+    const published = h.remote.commits.get(h.remote.head)?.get("vault/Notes/Log.md");
+    expect(published?.oid).toBe(await contentOid("v2 local"));
+    expect(anchorMap(h.store.state).get("Notes/Log.md")).toBe(published?.oid);
+    expect(h.vault.text("Notes/Log.md")).toBe("typed after upload started");
+    const next = await h.engine.preview();
+    expect(actions(next)).toEqual(["push:Notes/Log.md"]);
+    expect(only(next.items).local).toBe(await contentOid("typed after upload started"));
+  });
+
+  it("does not fetch a deferred open note or prevent a different note from syncing", async () => {
+    const remote = new FakeRemote();
+    await remote.commit(HEAD0, { "vault/Open.md": "remote new", "vault/Closed.md": "another note" });
+    const h = harness({ remote, files: { "Open.md": "old" }, store: new MemoryStore(noteState({ "Open.md": await contentOid("old") })) });
+    const vault = Object.assign(h.vault, { isPullDeferred: (path: string): boolean => path === "Open.md" });
+    const preview = await h.engine.preview();
+    const batch = nextBatch(preview, "vault", false);
+    expect(batch.deferredPulls.map(item => item.path)).toEqual(["Open.md"]);
+    expect(batch.pulls.map(item => item.path)).toEqual(["Closed.md"]);
+    // Closing after preview does not silently add the file to the approved batch.
+    vault.isPullDeferred = () => false;
+    const result = await h.engine.apply(preview);
+    expect(result.pulled).toBe(1);
+    expect(result.skipped).toBe(1);
+    expect(remote.readPaths).toEqual(["vault/Closed.md"]);
+    expect(h.vault.text("Open.md")).toBe("old");
+    expect(anchorMap(h.store.state).get("Open.md")).toBe(await contentOid("old"));
+    expect((await h.engine.apply(await h.engine.preview())).pulled).toBe(1);
+    expect(h.vault.text("Open.md")).toBe("remote new");
+  });
+
+  it("does not let a writable vault buffer mutate the payload after the batch is prepared", async () => {
+    const h = await pushSetup();
+    const plan = await h.engine.preview();
+    const mutable = h.vault.files.get("Notes/Log.md")!;
+    h.remote.onPublish = () => { mutable[0] = 120; };
+    expect((await h.engine.apply(plan)).uploaded).toBe(1);
+    expect(h.vault.text("Notes/Log.md")).toBe("x2 local");
+    expect(h.remote.commits.get(h.remote.head)?.get("vault/Notes/Log.md")?.oid).toBe(await contentOid("v2 local"));
+    expect(actions(await h.engine.preview())).toEqual(["push:Notes/Log.md"]);
   });
 
   it("rejects a plan after any local change", async () => {
@@ -695,6 +981,15 @@ describe("unknown-write journal", () => {
     expect(ctx.remote.publishes).toHaveLength(1);
   });
 
+  it("does not retain an upload journal when network preflight failed before the send", async () => {
+    const h = await pushSetup();
+    h.remote.publish = async () => { throw new SyncError("network", "repo preflight failed"); };
+    await expectSyncError(h.engine.apply(await h.engine.preview()), "network");
+    expect(h.store.state.pending).toBeUndefined();
+    expect(h.remote.publishes).toHaveLength(0);
+    expect(actions(await h.engine.preview())).toEqual(["push:Notes/Log.md"]);
+  });
+
   it("clears the journal only for an explicitly classified rejection", async () => {
     const ctx = await pushSetup();
     ctx.remote.publishError = new SyncError("permission", "目标分支受保护。");
@@ -759,6 +1054,20 @@ describe("GitLab review mode", () => {
     expect(anchorMap(ctx.store.state).get("Notes/Log.md")).toBe(await contentOid("v2 local"));
     expect(ctx.remote.publishes).toHaveLength(1);
     expect(ctx.remote.evidenceChecks).toHaveLength(0);
+  });
+
+  it("continues pulling if the target contains the review commit and then changes the same note", async () => {
+    const ctx = await reviewPending();
+    await ctx.remote.commit(MERGED, { "vault/Notes/Log.md": "updated after merge" });
+    ctx.remote.head = MERGED;
+    ctx.remote.ancestors.add(`${HEAD0}->${MERGED}`);
+    ctx.remote.ancestors.add(`${ctx.staged}->${MERGED}`);
+    const plan = await ctx.engine.preview();
+    expect(plan.pending).toBeUndefined();
+    expect(actions(plan)).toEqual(["pull:Notes/Log.md"]);
+    expect((await ctx.engine.apply(plan)).pulled).toBe(1);
+    expect(ctx.vault.text("Notes/Log.md")).toBe("updated after merge");
+    expect(ctx.remote.publishes).toHaveLength(1);
   });
 
   it("detaches a known review commit without touching the remote branch", async () => {

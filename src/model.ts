@@ -35,6 +35,17 @@ export interface RemoteSnapshot {
   readonly entries: ReadonlyMap<string, RemoteEntry>;
 }
 
+/** The forge explicitly confirmed a repository with no branch history. Never a synthetic snapshot. */
+export interface EmptyRemote {
+  readonly repository: RepoIdentity;
+  readonly branch: string;
+}
+
+// One fixed, create-only path per repository; excluded from all vault sync scopes.
+export const INITIALIZATION_PATH = ".universal-gitless-sync";
+export const INITIALIZATION_CONTENT = "Initialized by Universal Gitless Sync.\n";
+export const INITIALIZATION_MESSAGE = "chore(sync): initialize sync repository";
+
 export interface RemoteChange {
   readonly path: string;
   readonly before?: RemoteEntry;
@@ -52,8 +63,14 @@ export interface Publication {
 export interface RemoteRepository {
   readonly mode: "direct" | "review";
   snapshot(oid?: string): Promise<RemoteSnapshot>;
+  /** Positive empty-state proof only. A missing branch or 404 is never proof. */
+  detectEmpty?(): Promise<EmptyRemote | null>;
+  /** Rechecks repository identity, privacy and emptiness; sends one create-only seed write. */
+  initialize?(target: EmptyRemote, beforeSend?: () => void): Promise<string>;
   read(entry: RemoteEntry): Promise<Uint8Array>;
-  publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string): Promise<Publication>;
+  /** Call beforeSend after preflight and immediately before the mutation leaves the transport.
+   * Both mutation methods report an ambiguous send or response as unknown-write. */
+  publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void): Promise<Publication>;
   /** Return positive evidence only; null does not imply a previous write failed. */
   findPublication(id: string, parent: string, repositoryId: string): Promise<Publication | null>;
   /** True only for verified reachability of ancestor from the pinned head. */
@@ -62,7 +79,7 @@ export interface RemoteRepository {
 
 export interface HttpRequest {
   readonly url: string;
-  readonly method?: "GET" | "POST" | "HEAD";
+  readonly method?: "GET" | "POST" | "PUT" | "HEAD";
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
   /** Resource budget: the transport must refuse larger bodies when possible. */
@@ -92,6 +109,8 @@ export class SyncError extends Error {
 
 export const MAX_FILE_BYTES = 5 * 1024 * 1024;
 export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+/** Raw contents budget, leaving room for base64 and the JSON envelope. */
+export const MAX_BATCH_CONTENT_BYTES = Math.floor((MAX_REQUEST_BYTES * 3) / 4) - 64 * 1024;
 export const MAX_BATCH_FILES = 50;
 export const MAX_TREE_ENTRIES = 60_000;
 export const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;

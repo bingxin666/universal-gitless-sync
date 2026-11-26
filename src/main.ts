@@ -5,7 +5,7 @@ import type { DeviceSession } from "./auth";
 import { nextBatch, SyncEngine } from "./engine";
 import type { ApplyResult, Pending, SyncPlan } from "./engine";
 import { MAX_BATCH_FILES, SyncError } from "./model";
-import type { Connection } from "./model";
+import type { Connection, EmptyRemote } from "./model";
 import { createSyncRepository } from "./repository";
 import { DEFAULT_DRAFT, readDraft, validateConnection } from "./safety";
 import type { ConnectionDraft } from "./safety";
@@ -104,12 +104,38 @@ export default class UniversalGitlessSync extends Plugin {
     await this.run(async () => {
       if (this.modal) throw new SyncError("local", "请先关闭当前对话框。");
       const runtime = await this.getRuntime();
-      const plan = await runtime.engine.preview(() => this.suspended());
+      const connection = await runtime.engine.previewConnection(() => this.suspended());
       if (this.suspended()) throw new SyncError("cancelled", "已暂停。请回到 Obsidian 重新预览。");
-      const modal = new PreviewModal(this.app, this, runtime, plan, () => { if (this.modal === modal) this.modal = undefined; });
-      this.modal = modal;
-      modal.open();
+      if (connection.kind === "empty") this.showInitialization(runtime, connection.target, connection.retry);
+      else this.showPreview(runtime, connection.plan);
     });
+  }
+
+  private showPreview(runtime: Runtime, plan: SyncPlan): void {
+    const modal = new PreviewModal(this.app, this, runtime, plan, () => { if (this.modal === modal) this.modal = undefined; });
+    this.modal = modal;
+    modal.open();
+  }
+
+  private showInitialization(runtime: Runtime, target: EmptyRemote, retry: boolean): void {
+    const modal = new Modal(this.app);
+    modal.setTitle(retry ? "重新确认空仓初始化" : "初始化私有空仓？");
+    const content = modal.contentEl;
+    content.createEl("p", { text: `${target.repository.path} · ${target.branch}` });
+    content.createEl("p", { text: "若仓库仍为空，将在目标分支创建首个提交，仅添加一个隐藏标记。不上传笔记、不覆盖文件，也不创建仓库。" });
+    content.createEl("p", { text: `Vault 同步范围：${runtime.connection.prefix || "仓库根目录"}。初始化后会先显示同步预览。` });
+    if (retry) content.createEl("p", { cls: "ugs-warning", text: "上次初始化未确认。平台仍报告仓库为空；本次只允许创建同一个标记。" });
+    new Setting(content).addButton(button => button.setButtonText("初始化并预览").setCta().onClick(() => {
+      modal.close();
+      void this.run(async () => {
+        if (runtime !== this.runtime) throw new SyncError("conflict", "连接已变化，请再次核对远端。");
+        const plan = await runtime.engine.initializeEmpty(target, () => this.suspended());
+        if (!this.suspended()) this.showPreview(runtime, plan);
+      });
+    })).addButton(button => button.setButtonText("取消").onClick(() => modal.close()));
+    modal.onClose = () => { if (this.modal === modal) this.modal = undefined; };
+    this.modal = modal;
+    modal.open();
   }
 
   async apply(runtime: Runtime, plan: SyncPlan, deletes: boolean): Promise<void> {
@@ -142,7 +168,7 @@ export default class UniversalGitlessSync extends Plugin {
       // A lost response is not proof that the provider rejected a write.
       let state;
       try { state = await runtime.state.load(); } catch { /* explicit recovery of unreadable local state */ }
-      if (state?.pending) throw new SyncError("conflict", "有未确认或待审写入，不能重置基线。先重新预览核对远端。");
+      if (state?.pending || state?.initialization) throw new SyncError("conflict", "有未确认或待审写入，不能重置基线。先重新预览核对远端。");
       runtime.state.reset();
       runtime.stop();
       this.runtime = undefined;
@@ -153,8 +179,10 @@ export default class UniversalGitlessSync extends Plugin {
   private async validateAuthorized(runtime: Runtime): Promise<void> {
     await this.run(async () => {
       if (runtime !== this.runtime) return;
-      const plan = await runtime.engine.preview(() => this.suspended());
-      new Notice(`OAuth 已连接：${plan.snapshot.repository.path} · 已读取目标分支。使用“Preview and sync”继续。`, 7000);
+      const result = await runtime.engine.previewConnection(() => this.suspended());
+      if (this.suspended()) return;
+      if (result.kind === "empty") this.showInitialization(runtime, result.target, result.retry);
+      else new Notice(`OAuth 已连接：${result.plan.snapshot.repository.path} · 已读取目标分支。使用“Preview and sync”继续。`, 7000);
     });
   }
 
@@ -243,7 +271,7 @@ class SyncSettings extends PluginSettingTab {
     instance.settingEl.toggle(draft.provider === "gitlab");
     new Setting(root).setName("仓库路径").setDesc("GitHub：owner/repo；GitLab：group/subgroup/project。")
       .addText(text => text.setValue(draft.repository).onChange(v => { draft.repository = v; }));
-    new Setting(root).setName("目标分支").setDesc("仓库必须已初始化，例如创建时加入 README。")
+    new Setting(root).setName("目标分支").setDesc("填现有分支名；私有空仓按平台允许的初始分支一次确认后创建。")
       .addText(text => text.setValue(draft.branch).onChange(v => { draft.branch = v; }));
     new Setting(root).setName("仓库目录").setDesc("Vault 根映射到此相对目录。留空表示仓库根，默认 vault。")
       .addText(text => text.setValue(draft.prefix).onChange(v => { draft.prefix = v; }));
@@ -384,6 +412,14 @@ class PreviewModal extends Modal {
     root.createEl("p", { cls: "ugs-status", text: `${snapshot.repository.path} · ${connection.branch} · ${snapshot.head.slice(0, 10)} · ${snapshot.repository.private ? "私有" : "公开 / 只读"}` });
     root.createEl("p", { text: `待下载 ${pulls.length} 项，待${isReview ? "提交审阅" : "上传"} ${pushes.length} 项，需处理 ${blocked.length} 项。每次最多逐批处理 ${MAX_BATCH_FILES} 项。` });
     if (this.plan.initial) root.createEl("p", { text: "首次绑定：同路径、不同内容的文件会保留两端，不推导删除。" });
+    const deferred = pulls.filter(item => item.deferred);
+    if (deferred.length) {
+      const detail = root.createEl("details");
+      detail.createEl("summary", { text: `已推迟 ${deferred.length} 项下载：笔记标签页仍打开` });
+      const list = detail.createEl("ul", { cls: "ugs-file-list" });
+      for (const item of deferred.slice(0, 120)) list.createEl("li").createEl("code", { text: item.path });
+      detail.createEl("p", { text: "关闭这些标签页后重新预览。其他文件仍可同步。" });
+    }
     if (pending) {
       const warn = root.createDiv({ cls: "ugs-warning" });
       warn.createEl("p", { text: pending.publication?.mode === "review"

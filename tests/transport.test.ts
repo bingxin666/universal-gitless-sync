@@ -60,6 +60,15 @@ describe("Obsidian networking", () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it("uses strict fetch rather than native requests for the create-only GitHub bootstrap", async () => {
+    const { transport, fetch } = setup("github");
+    await transport.send({ url: "https://api.github.com/repos/team/notes/contents/.universal-gitless-sync", method: "PUT",
+      headers: { Authorization: "Bearer example", "content-type": "application/json" }, body: "{}" });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0]?.[1]).toMatchObject({ method: "PUT", redirect: "error", credentials: "omit", mode: "cors" });
+    expect(obsidian.requestUrl).not.toHaveBeenCalled();
+  });
+
   it("fails closed without falling back to native transport on CORS/redirect errors", async () => {
     const { transport, fetch } = setup();
     fetch.mockRejectedValueOnce(new TypeError("Failed to fetch"));

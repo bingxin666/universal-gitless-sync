@@ -1,4 +1,4 @@
-import { MAX_BATCH_FILES, MAX_FILE_BYTES, MAX_REQUEST_BYTES, SyncError } from "../model";
+import { MAX_BATCH_CONTENT_BYTES, MAX_BATCH_FILES, MAX_FILE_BYTES, SyncError } from "../model";
 import type { RemoteChange, RemoteSnapshot } from "../model";
 import { assertRelativePath, joinRepoPath } from "./support";
 
@@ -40,7 +40,7 @@ export interface PlannedChangeSet {
  * (a 4/3 expansion) inside a JSON envelope, so the raw budget is derived from
  * the request limit rather than assuming it.
  */
-export const MAX_PLAN_BYTES = Math.floor((MAX_REQUEST_BYTES * 3) / 4) - 64 * 1024;
+export const MAX_PLAN_BYTES = MAX_BATCH_CONTENT_BYTES;
 
 export function planChanges(
   snapshot: RemoteSnapshot,

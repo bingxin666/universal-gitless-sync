@@ -1,5 +1,5 @@
-import { MAX_BATCH_FILES, MAX_FILE_BYTES, MAX_REQUEST_BYTES, SyncError } from "./model";
-import type { Connection, Publication, RemoteChange, RemoteEntry, RemoteRepository, RemoteSnapshot } from "./model";
+import { INITIALIZATION_CONTENT, INITIALIZATION_PATH, MAX_BATCH_CONTENT_BYTES, MAX_BATCH_FILES, MAX_FILE_BYTES, MAX_REQUEST_BYTES, SyncError } from "./model";
+import type { Connection, EmptyRemote, Publication, RemoteChange, RemoteEntry, RemoteRepository, RemoteSnapshot } from "./model";
 import { assertNoPathAliases, blobOid, foldPath, inManagedScope, isLfsPointer,
   isOid, isPortablePath, randomId, repositoryPath } from "./safety";
 
@@ -8,6 +8,8 @@ export interface LocalVault {
   readonly configDir: string;
   list(): readonly LocalEntry[];
   read(path: string): Promise<Uint8Array | null>;
+  /** Avoid fetching a download we cannot safely apply to an open editor yet. */
+  isPullDeferred?(path: string): boolean;
   /** Returns false instead of overwriting a different or concurrently edited file. */
   write(path: string, expected: Uint8Array | null, bytes: Uint8Array): Promise<boolean>;
 }
@@ -26,6 +28,8 @@ export interface SyncState {
   head?: string;
   anchors: [string, string][];
   pending?: Pending;
+  /** Only a fixed, create-only seed is permitted while a bootstrap attempt is unresolved. */
+  initialization?: { readonly repositoryId: string };
 }
 export interface StateStore {
   load(): Promise<SyncState>;
@@ -39,6 +43,7 @@ export interface PlannedChange {
   readonly local: string | null;
   readonly remote?: RemoteEntry;
   readonly size: number;
+  readonly deferred?: boolean;
 }
 export interface BlockedPath { readonly path: string; readonly reason: string }
 export interface SyncPlan {
@@ -49,6 +54,9 @@ export interface SyncPlan {
   readonly pending?: Pending;
   readonly previouslyTracked: number;
 }
+export type ConnectionPreview = { readonly kind: "sync"; readonly plan: SyncPlan } |
+  { readonly kind: "empty"; readonly target: EmptyRemote; readonly retry: boolean };
+
 export interface ApplyResult {
   readonly pulled: number;
   readonly uploaded: number;
@@ -63,36 +71,47 @@ const textExtension = /\.(md|txt)$/i;
 
 /** The preview and apply use the same bounded batch, including deletion decisions. */
 export function nextBatch(plan: SyncPlan, prefix: string, allowDeletes: boolean): {
-  pulls: PlannedChange[]; pushes: PlannedChange[]; deletionAllowed: boolean; skippedDeletes: number;
+  pulls: PlannedChange[]; pushes: PlannedChange[]; deferredPulls: PlannedChange[];
+  deletionAllowed: boolean; skippedDeletes: number;
 } {
-  const pulls = plan.items.filter(item => item.side === "pull").slice(0, MAX_BATCH_FILES);
+  const incoming = plan.items.filter(item => item.side === "pull" && !item.deferred);
+  const deferredPulls = plan.items.filter(item => item.side === "pull" && item.deferred);
   const candidates = plan.items.filter(item => item.side === "push");
   const deletions = candidates.filter(item => item.local === null).length;
   const tracked = Math.max(1, plan.previouslyTracked);
   const deletionAllowed = deletions > 0 && deletions < MAX_REMOTE_DELETES && deletions < tracked && deletions / tracked <= 0.2;
   const skippedDeletes = (allowDeletes && deletionAllowed) ? 0 : deletions;
-  let budget = 4_096;
+  // Reserve slots in both directions when both have work; the cap is for the whole batch.
+  const pushSlots = MAX_BATCH_FILES - Math.min(incoming.length, Math.floor(MAX_BATCH_FILES / 2));
+  let envelope = 4_096, raw = 0;
   const pushes: PlannedChange[] = [];
   for (const item of candidates) {
     if (item.local === null && skippedDeletes) continue;
     const cost = Math.ceil(item.size / 3) * 4 + (item.path.length + prefix.length) * 6 + 256;
-    if (pushes.length >= MAX_BATCH_FILES || budget + cost > MAX_REQUEST_BYTES) break;
+    if (pushes.length >= pushSlots || raw + item.size > MAX_BATCH_CONTENT_BYTES || envelope + cost > MAX_REQUEST_BYTES) break;
     pushes.push(item);
-    budget += cost;
+    raw += item.size;
+    envelope += cost;
   }
-  return { pulls, pushes, deletionAllowed, skippedDeletes };
+  const pulls = incoming.slice(0, MAX_BATCH_FILES - pushes.length);
+  return { pulls, pushes, deferredPulls, deletionAllowed, skippedDeletes };
 }
 
 export class SyncEngine {
   private busy = false;
   private latestPlan?: SyncPlan;
+  private latestInitialization?: EmptyRemote;
   private stopped = false;
 
   constructor(private readonly connection: Connection, private readonly remote: RemoteRepository,
     private readonly vault: LocalVault, private readonly store: StateStore) {}
 
   /** Stop new effects when the plugin is unloaded. Already issued network writes cannot be cancelled safely. */
-  stop(): void { this.stopped = true; this.latestPlan = undefined; }
+  stop(): void {
+    this.stopped = true;
+    this.latestPlan = undefined;
+    this.latestInitialization = undefined;
+  }
 
   private ensureRunning(suspended?: () => boolean): void {
     if (this.stopped || suspended?.()) throw new SyncError("cancelled", "同步已暂停；请回到前台重新打开预览。");
@@ -108,20 +127,121 @@ export class SyncEngine {
   async preview(suspended?: () => boolean): Promise<SyncPlan> {
     return this.exclusive(async () => {
       this.latestPlan = undefined;
-      const snapshot = await this.remote.snapshot();
-      let state = await this.store.load();
-      this.ensureRunning(suspended);
-      this.verifyBinding(state, snapshot);
-      if (state.head && state.head !== snapshot.head &&
-        (!this.remote.isAncestor || !await this.remote.isAncestor(state.head, snapshot.head, snapshot.repository.id))) {
-        throw new SyncError("conflict", "目标分支已更换或历史不可确认；为避免丢文件，已停止同步。请检查分支或重新绑定。");
-      }
-      state = await this.reconcile(state, snapshot);
-      this.ensureRunning(suspended);
-      const plan = await this.makePlan(snapshot, state, suspended);
-      this.latestPlan = plan;
-      return plan;
+      this.latestInitialization = undefined;
+      const state = await this.store.load();
+      return this.preparePreview(await this.remote.snapshot(), state, suspended);
     });
+  }
+
+  /** Detecting an empty remote never modifies it. Only a confirmed action may initialize it. */
+  async previewConnection(suspended?: () => boolean): Promise<ConnectionPreview> {
+    return this.exclusive(async () => {
+      this.latestPlan = undefined;
+      this.latestInitialization = undefined;
+      const state = await this.store.load();
+      let snapshot: RemoteSnapshot;
+      try { snapshot = await this.remote.snapshot(); }
+      catch (error) {
+        if (!(error instanceof SyncError) || !["not-found", "conflict"].includes(error.code) ||
+          !this.remote.detectEmpty || !this.remote.initialize || state.head || state.repositoryId || state.pending) throw error;
+        this.ensureRunning(suspended);
+        const target = await this.remote.detectEmpty();
+        this.ensureRunning(suspended);
+        if (!target) throw error;
+        this.checkInitialization(state, target);
+        this.latestInitialization = target;
+        return { kind: "empty", target, retry: state.initialization !== undefined };
+      }
+      return { kind: "sync", plan: await this.preparePreview(snapshot, state, suspended) };
+    });
+  }
+
+  async initializeEmpty(target: EmptyRemote, suspended?: () => boolean): Promise<SyncPlan> {
+    return this.exclusive(async () => {
+      if (target !== this.latestInitialization || !this.remote.detectEmpty || !this.remote.initialize) {
+        throw new SyncError("conflict", "空仓确认已失效，请重新核对远端。");
+      }
+      this.latestInitialization = undefined;
+      this.ensureRunning(suspended);
+      const state = await this.store.load();
+      const fresh = await this.remote.detectEmpty();
+      this.ensureRunning(suspended);
+      if (!fresh || fresh.repository.id !== target.repository.id || fresh.branch !== target.branch) {
+        throw new SyncError("conflict", "远端在确认后已变化。未写入，请重新预览。");
+      }
+      this.checkInitialization(state, fresh);
+      const journaled = { ...state, initialization: { repositoryId: fresh.repository.id } };
+      await this.store.save(journaled);
+      if (this.stopped || suspended?.()) {
+        await this.store.save(state);
+        throw new SyncError("cancelled", "已暂停，未发送初始化请求。");
+      }
+      let oid: string;
+      let sent = false;
+      try {
+        oid = await this.remote.initialize(fresh, () => {
+          this.ensureRunning(suspended);
+          sent = true;
+        });
+      } catch (error) {
+        if (!sent || this.definiteRejection(error)) {
+          await this.store.save(state);
+          throw error;
+        }
+        throw this.unknownInitialization();
+      }
+      let snapshot: RemoteSnapshot;
+      try {
+        if (!isOid(oid)) throw this.unknownInitialization();
+        const seed = await this.remote.snapshot(oid);
+        const marker = seed.entries.get(INITIALIZATION_PATH);
+        const expected = await blobOid(new TextEncoder().encode(INITIALIZATION_CONTENT), oid);
+        if (seed.head !== oid || seed.repository.id !== target.repository.id || seed.entries.size !== 1 ||
+          marker?.kind !== "file" || marker.oid !== expected) throw this.unknownInitialization();
+        snapshot = await this.remote.snapshot();
+        this.verifyBinding(journaled, snapshot);
+        if (snapshot.head !== oid && (!this.remote.isAncestor ||
+          !await this.remote.isAncestor(oid, snapshot.head, target.repository.id))) throw this.unknownInitialization();
+      } catch { throw this.unknownInitialization(); }
+      return this.preparePreview(snapshot, journaled, suspended);
+    });
+  }
+
+  private unknownInitialization(): SyncError {
+    return new SyncError("unknown-write", "首个提交结果未确认。记录已保留；重新预览会先核对分支，不会自动重发。");
+  }
+
+  private checkInitialization(state: SyncState, target: EmptyRemote): void {
+    if (state.head || state.repositoryId || state.pending || state.anchors.length || target.branch !== this.connection.branch ||
+      (state.initialization && state.initialization.repositoryId !== target.repository.id)) {
+      throw new SyncError("conflict", "空仓与本机绑定或初始化记录不一致，未写入。");
+    }
+    if (this.connection.access !== "write" || !target.repository.private) {
+      throw new SyncError("permission", "只有读写授权的私有空仓可在插件内初始化；请在平台上初始化后重新预览。");
+    }
+  }
+
+  private async preparePreview(snapshot: RemoteSnapshot, initial: SyncState, suspended?: () => boolean): Promise<SyncPlan> {
+    let state = initial;
+    this.ensureRunning(suspended);
+    this.verifyBinding(state, snapshot);
+    if (state.head && state.head !== snapshot.head &&
+      (!this.remote.isAncestor || !await this.remote.isAncestor(state.head, snapshot.head, snapshot.repository.id))) {
+      throw new SyncError("conflict", "目标分支已更换或历史不可确认；为避免丢文件，已停止同步。请检查分支或重新绑定。");
+    }
+    // A branch may have been created by someone else. With no content baseline,
+    // compare both sides as a new binding. Only apply acknowledges that preview.
+    state = await this.reconcile(state, snapshot);
+    this.ensureRunning(suspended);
+    const plan = await this.makePlan(snapshot, state, suspended);
+    this.latestPlan = plan;
+    return plan;
+  }
+
+  private definiteRejection(error: unknown): error is SyncError {
+    // Preflight failures never cross beforeSend. After it, require a definite
+    // rejection (for example, HTTP 413) instead of assuming no write occurred.
+    return error instanceof SyncError && ["auth", "permission", "conflict", "not-found", "rate-limit", "limit"].includes(error.code);
   }
 
   /** A known staged commit can be detached explicitly. This never deletes its remote branch. */
@@ -158,16 +278,19 @@ export class SyncEngine {
         if (oid) anchors.set(path, oid); else anchors.delete(path);
       }
       state = { ...state, repositoryId: current.repository.id, head: current.head, anchors: [...anchors] };
+      delete state.initialization;
       await this.store.save(state);
       let pulled = 0, uploaded = 0, skipped = 0;
       let publication: Publication | undefined;
-      const batch = nextBatch(live, this.connection.prefix, options.allowDeletes === true);
+      // Do not silently add a file if a deferred tab closed after the preview.
+      const batch = nextBatch(plan, this.connection.prefix, options.allowDeletes === true);
       const { pulls } = batch;
-      skipped += batch.skippedDeletes;
+      skipped += batch.skippedDeletes + batch.deferredPulls.length;
 
       for (const item of pulls) {
         this.ensureRunning(options.suspended);
         if (!item.remote) continue; // Incoming deletes are never part of the executable plan.
+        if (this.vault.isPullDeferred?.(item.path)) { skipped++; continue; }
         const bytes = await this.verifiedRead(this.remote, item.remote);
         this.ensureRunning(options.suspended);
         const local = await this.checkedLocal(item.path, item.local, current.head);
@@ -205,10 +328,15 @@ export class SyncEngine {
           await this.store.save(unsent);
           throw new SyncError("cancelled", "同步已暂停，未发送远端写请求。");
         }
-        try { publication = await this.remote.publish(current, changes, pending.id); }
-        catch (error) {
-          // Only adapter-classified, explicit rejection permits removing the send intent.
-          if (error instanceof SyncError && ["auth", "permission", "config", "conflict", "not-found", "rate-limit"].includes(error.code)) {
+        let sent = false;
+        try {
+          publication = await this.remote.publish(current, changes, pending.id, () => {
+            this.ensureRunning(options.suspended);
+            sent = true;
+          });
+        } catch (error) {
+          // Preflight may fail before a send; after it, require a definite rejection.
+          if (!sent || this.definiteRejection(error)) {
             const rejected = { ...state }; delete rejected.pending;
             await this.store.save(rejected);
             throw error;
@@ -225,14 +353,17 @@ export class SyncEngine {
 
   private verifyBinding(state: SyncState, snapshot: RemoteSnapshot): void {
     if (!isOid(snapshot.head)) throw new SyncError("protocol", "远端分支没有有效的提交 ID。");
-    if (state.repositoryId && state.repositoryId !== snapshot.repository.id) {
+    if ((state.repositoryId && state.repositoryId !== snapshot.repository.id) ||
+      (state.initialization && state.initialization.repositoryId !== snapshot.repository.id)) {
       throw new SyncError("conflict", "仓库身份已变化；请检查后重新绑定，不能沿用旧同步基线。");
     }
   }
 
   private async verifyPublication(publication: Publication, pending: Pending): Promise<void> {
     if (publication.mode !== this.remote.mode || !isOid(publication.oid)) throw new SyncError("unknown-write", "提交结果无法确认，已保留恢复记录。");
-    const published = await this.remote.snapshot(publication.oid);
+    let published: RemoteSnapshot;
+    try { published = await this.remote.snapshot(publication.oid); }
+    catch { throw new SyncError("unknown-write", "提交已返回，但尚无法核对远端内容。已保留恢复记录，不会自动重试。"); }
     if (published.repository.id !== pending.repositoryId || published.head !== publication.oid ||
       !this.hasEffects(published, pending.effects)) {
       throw new SyncError("unknown-write", "提交内容与计划不符，已保留恢复记录，不会自动重试。");
@@ -283,7 +414,14 @@ export class SyncEngine {
       pending = state.pending;
       if (!pending) return state;
     }
-    if (pending.publication?.mode === "review" && this.hasEffects(snapshot, pending.effects)) {
+    const review = pending.publication?.mode === "review" ? pending.publication : undefined;
+    if (review) {
+      // A non-squash merge may have landed even if a later commit changed its files.
+      if (!this.hasEffects(snapshot, pending.effects)) {
+        if (review.oid === snapshot.head || pending.parent === snapshot.head ||
+          !await this.remote.isAncestor?.(review.oid, snapshot.head, pending.repositoryId)) return state;
+        await this.verifyPublication(review, pending);
+      }
       const anchors = new Map(state.anchors);
       this.recordEffects(anchors, pending.effects);
       const next = { ...state, head: snapshot.head, anchors: [...anchors] };
@@ -322,11 +460,12 @@ export class SyncEngine {
       const remote = r?.oid ?? null;
       if (local === remote) { equal.set(path, local); continue; }
       if ((b === null || local === b) && local === null && r) {
-        items.push({ path, side: "pull", local, remote: r, size: r.size ?? 0 }); continue;
+        items.push({ path, side: "pull", local, remote: r, size: r.size ?? 0, deferred: this.vault.isPullDeferred?.(path) }); continue;
       }
       if (local === b && r && remote !== b) {
-        if (textExtension.test(path)) items.push({ path, side: "pull", local, remote: r, size: r.size ?? 0 });
-        else blocked.push({ path, reason: "远端附件有更新：首版不原地覆盖附件，请先手动备份并协调两端。" });
+        if (textExtension.test(path)) {
+          items.push({ path, side: "pull", local, remote: r, size: r.size ?? 0, deferred: this.vault.isPullDeferred?.(path) });
+        } else blocked.push({ path, reason: "远端附件有更新：首版不原地覆盖附件，请先手动备份并协调两端。" });
         continue;
       }
       if (local === b && remote === null) {
@@ -383,6 +522,7 @@ export class SyncEngine {
     const current = await this.vault.read(path);
     if (expected === null) return current === null ? null : undefined;
     if (!current || current.length > MAX_FILE_BYTES || isLfsPointer(current)) return undefined;
-    return await blobOid(current, head) === expected ? current : undefined;
+    const savedBytes = new Uint8Array(current);
+    return await blobOid(savedBytes, head) === expected ? savedBytes : undefined;
   }
 }

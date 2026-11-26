@@ -78,10 +78,7 @@ export class ObsidianVault implements LocalVault {
     this.validate(path);
     const vault = this.app.vault;
     await assertDesktopPath(vault.adapter, path);
-    if (this.app.workspace.getLeavesOfType("markdown").some(leaf => {
-      const view = leaf.view as { file?: TFile | null };
-      return view.file?.path === path;
-    })) return false;
+    if (this.isPullDeferred(path)) return false;
     if (expected === null) {
       const segments = path.split("/");
       let dir = "";
@@ -94,7 +91,7 @@ export class ObsidianVault implements LocalVault {
         catch { return false; }
       }
       await assertDesktopPath(vault.adapter, path);
-      if (vault.getAbstractFileByPath(path) || await vault.adapter.exists(path)) return false;
+      if (vault.getAbstractFileByPath(path) || await vault.adapter.exists(path) || this.isPullDeferred(path)) return false;
       try { await vault.createBinary(path, new Uint8Array(bytes).buffer); }
       catch { return false; }
       return true;
@@ -107,7 +104,7 @@ export class ObsidianVault implements LocalVault {
     const changed = new Error();
     try {
       await vault.process(file, text => {
-        if (text !== before || file.path !== path) throw changed;
+        if (text !== before || file.path !== path || this.isPullDeferred(path)) throw changed;
         return after;
       });
     } catch (error) {
@@ -119,6 +116,23 @@ export class ObsidianVault implements LocalVault {
       throw new SyncError("local", "本地写入后的字节不一致，没有更新同步基线。");
     }
     return true;
+  }
+
+  isPullDeferred(path: string): boolean {
+    const target = foldPath(path);
+    let open = false;
+    this.app.workspace.iterateAllLeaves(leaf => {
+      if (open) return;
+      if (leaf.isDeferred) {
+        const view = leaf.getViewState();
+        const file = view.state?.file;
+        if (view.type === "markdown" && typeof file === "string" && foldPath(file) === target) open = true;
+      } else if (leaf.view.getViewType() === "markdown") {
+        const file = (leaf.view as { file?: TFile | null }).file;
+        if (file && foldPath(file.path) === target) open = true;
+      }
+    });
+    return open;
   }
 
   private validate(path: string): void {

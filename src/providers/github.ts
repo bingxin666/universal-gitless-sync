@@ -1,4 +1,7 @@
 import {
+  INITIALIZATION_CONTENT,
+  INITIALIZATION_MESSAGE,
+  INITIALIZATION_PATH,
   MAX_BATCH_FILES,
   MAX_FILE_BYTES,
   MAX_REQUEST_BYTES,
@@ -9,6 +12,7 @@ import {
 } from "../model";
 import type {
   Connection,
+  EmptyRemote,
   HttpResponse,
   Publication,
   RemoteChange,
@@ -40,6 +44,7 @@ import {
   optionalNumber,
   protocolError,
   assertReadableSize,
+  gitBlobOid,
   readBase64Envelope,
   serverObjectId,
   serverPath,
@@ -48,8 +53,8 @@ import {
 } from "./support";
 
 /**
- * GitHub.com adapter: REST for pinned reads, GraphQL `createCommitOnBranch`
- * with `expectedHeadOid` for the only write path.
+ * GitHub.com adapter: REST for pinned reads and initial marker creation;
+ * GraphQL `createCommitOnBranch` with `expectedHeadOid` for ordinary uploads.
  *
  * Fixed hosts: `https://api.github.com` for data and `https://github.com` for
  * links. Nothing the server returns may redirect a subsequent request.
@@ -87,6 +92,24 @@ interface TreeListing {
   readonly items: readonly TreeItem[];
   readonly truncated: boolean;
 }
+
+/** The REST repository record, kept whole enough for the empty-state cross-check. */
+interface RepositoryRecord {
+  readonly identity: RepoIdentity;
+  readonly nodeId?: string;
+  /** Platform-configured default branch; present even when no branch exists yet. */
+  readonly defaultBranch?: string;
+}
+
+/**
+ * Empty-repository probe. `isEmpty` proves there is no branch history, the
+ * explicitly null `defaultBranchRef` proves no default branch exists, and the
+ * node id, name and visibility are then cross-checked against the REST record
+ * so a relayed or mismatched answer cannot pass as proof.
+ */
+const EMPTY_REPOSITORY_QUERY =
+  "query ($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {" +
+  " id databaseId nameWithOwner isPrivate isEmpty defaultBranchRef { name } } }";
 
 function parseJsonBody(response: HttpResponse, phase: RequestPhase): unknown {
   try {
@@ -181,10 +204,245 @@ class GithubRepository implements RemoteRepository {
     return bytes;
   }
 
+  /**
+   * Positive empty-state proof. REST supplies the identity and the platform's
+   * configured default branch; GraphQL proves `isEmpty` together with an
+   * explicitly null `defaultBranchRef`, and its node id / numeric id is
+   * cross-checked against the REST record so a mismatched or relayed answer
+   * cannot pass as proof.
+   *
+   * A 404, a permission failure, an empty `branches` list or a missing ref is
+   * never proof: only these two answers together are. A 409 from a Git data
+   * endpoint means "empty or unavailable" and is therefore never consulted.
+   *
+   * Public and read-only connections may still report an empty repository, so
+   * the caller can explain why initialization is refused; `initialize` is the
+   * only place that writes, and it enforces private plus write access.
+   */
+  async detectEmpty(): Promise<EmptyRemote | null> {
+    const state = await this.emptyState(await this.repositoryRecord());
+    if (state.kind === "not-empty") return null;
+
+    await this.refuseIfBranchesExist();
+
+    if (state.branch === undefined) {
+      throw new SyncError(
+        "conflict",
+        "仓库为空，但平台没有给出可用的默认分支；请先在平台上初始化仓库，再重新预览。",
+      );
+    }
+    if (state.branch !== this.config.branch) {
+      throw new SyncError(
+        "conflict",
+        `仓库为空，但平台的默认分支是 ${state.branch}，与当前设置的分支（${this.config.branch}）不一致；请把分支改为该默认分支后再初始化。`,
+      );
+    }
+    return { repository: state.identity, branch: state.branch };
+  }
+
+  /**
+   * Independent agreement from a different endpoint: a repository with no refs
+   * lists zero branches. A contradiction is never resolved by guessing.
+   */
+  private async refuseIfBranchesExist(): Promise<void> {
+    const branches = await this.listedBranches();
+    if (branches !== null && branches > 0) {
+      throw new SyncError("conflict", "仓库状态与分支列表不一致，远端可能刚刚变化；请重新预览。");
+    }
+  }
+
+  /**
+   * Count on the first page of the branch listing, or null when the endpoint
+   * did not answer in a form that can be read. Null is "no extra evidence": it
+   * never proves emptiness, and it never contradicts it either.
+   */
+  private async listedBranches(): Promise<number | null> {
+    try {
+      const response = await this.api.send(`${this.repoBase}/branches?per_page=1`, {
+        accept: GITHUB_ACCEPT,
+        extraHeaders: this.headers(),
+      }, "read");
+      const list = asArray(parseJsonBody(response, "read"), "分支列表");
+      return list.length;
+    } catch (error) {
+      // The GraphQL result is primary proof. Don't bypass explicit auth,
+      // rate-limit, network, or parse failures in the corroborating request.
+      if (error instanceof SyncError && error.code === "not-found") return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Makes exactly one create-only seed write at the repository root and returns
+   * the root commit id.
+   *
+   * Everything is re-proved immediately before the PUT: repository identity,
+   * privacy, write access and emptiness. There is no `sha`, no overwrite and no
+   * retry; a rejected first commit is a conflict for the engine to re-preview.
+   */
+  async initialize(target: EmptyRemote, beforeSend?: () => void): Promise<string> {
+    if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能初始化仓库。");
+    const expected = this.validateTarget(target);
+
+    // Two refusals are decided from the confirmed target alone, so they cost no
+    // request. The target came from `detectEmpty`, which may honestly report a
+    // public repository; refusing it here is the only place that matters.
+    if (!expected.private) throw new SyncError("permission", "只允许初始化私有仓库；请在平台上初始化后重新预览。");
+    if (expected.branch !== this.config.branch) {
+      throw new SyncError("conflict", "初始化目标分支与连接配置不一致；请重新预览。");
+    }
+
+    // Refresh immediately before the first write. Nothing may be inserted
+    // between this proof and the PUT below.
+    const record = await this.repositoryRecord();
+    if (record.identity.id !== expected.repositoryId) {
+      throw new SyncError("conflict", "远端仓库身份已变化，请重新绑定后再同步。");
+    }
+    if (!record.identity.private) throw new SyncError("permission", "只允许初始化私有仓库。");
+    const state = await this.emptyState(record);
+    if (state.kind !== "empty") {
+      throw new SyncError("conflict", "仓库已不再是空的（可能有其他设备刚刚初始化），请重新预览。");
+    }
+    if (state.branch === undefined) {
+      throw new SyncError("conflict", "平台没有给出可用的默认分支；请先在平台上初始化仓库后重新预览。");
+    }
+    if (state.branch !== expected.branch) {
+      throw new SyncError("conflict", "远端默认分支已变化，请重新预览。");
+    }
+    if (state.branch !== this.config.branch) {
+      throw new SyncError("conflict", "当前设置的分支与平台默认分支不一致；请修改分支后再初始化。");
+    }
+    await this.refuseIfBranchesExist();
+
+    const bytes = encodeUtf8(INITIALIZATION_CONTENT);
+    const body = JSON.stringify({
+      message: INITIALIZATION_MESSAGE,
+      content: encodeBase64(bytes),
+      branch: this.config.branch,
+    });
+
+    let response: HttpResponse;
+    try {
+      response = await this.api.send(`${this.repoBase}/contents/${encodeURIComponent(INITIALIZATION_PATH)}`, {
+        method: "PUT",
+        body,
+        beforeSend,
+        contentType: "application/json",
+        accept: GITHUB_ACCEPT,
+        extraHeaders: this.headers(),
+        limit: MAX_REQUEST_BYTES,
+      }, "write");
+    } catch (error) {
+      // 409/422 is a rejection (for example, a competing seed or branch rule).
+      // Never retry or force it.
+      if (error instanceof SyncError && error.code === "conflict") {
+        throw new SyncError("conflict", "首提交被拒绝，仓库可能已被其他设备初始化；没有重试，请重新预览。");
+      }
+      throw error;
+    }
+
+    try {
+      return this.readInitializationResult(response, bytes);
+    } catch {
+      // A 2xx with an unrecognised body cannot prove the marker was not
+      // created. Keep the journal: the marker itself is deterministic.
+      throw unknownWrite();
+    }
+  }
+
+  /**
+   * Accepts only a root-commit creation of this exact path with this exact
+   * content. Anything else is an unknown write, never a success.
+   */
+  private readInitializationResult(response: HttpResponse, bytes: Uint8Array): string {
+    const payload = asRecord(parseJsonBody(response, "read"), "初始化结果");
+    const content = asRecord(payload["content"], "初始化结果");
+    const commit = asRecord(payload["commit"], "初始化结果");
+    if (serverPath(content["path"], "初始化路径") !== INITIALIZATION_PATH) throw protocolError("初始化路径");
+    // The blob hash is the only proof that the accepted write is the fixed seed.
+    if (serverObjectId(content["sha"], "初始化对象") !== gitBlobOid(bytes)) throw protocolError("初始化对象");
+    const parents = asArray(commit["parents"], "初始化提交");
+    if (parents.length !== 0) throw protocolError("初始化提交");
+    return serverObjectId(commit["sha"], "初始化提交");
+  }
+
+  private validateTarget(target: EmptyRemote): { repositoryId: string; branch: string; private: boolean } {
+    if (typeof target !== "object" || target === null) throw new SyncError("local", "初始化目标无效。");
+    const repository = target.repository;
+    if (typeof repository !== "object" || repository === null) throw new SyncError("local", "初始化目标无效。");
+    const repositoryId = repository.id;
+    if (typeof repositoryId !== "string" || !/^[1-9]\d*$/.test(repositoryId)) {
+      throw new SyncError("local", "初始化目标无效。");
+    }
+    if (typeof repository.private !== "boolean") throw new SyncError("local", "初始化目标无效。");
+    const branch = safeBranchName(typeof target.branch === "string" ? target.branch : undefined);
+    if (branch === undefined) throw new SyncError("local", "初始化目标无效。");
+    return { repositoryId, branch, private: repository.private };
+  }
+
+  /**
+   * Proves "no branch history". Returns `not-empty` when emptiness is not
+   * positively proven, and otherwise the confirmed identity plus the platform's
+   * configured default branch — which is `undefined` when the platform did not
+   * supply a usable one, so the caller can refuse instead of guessing.
+   */
+  private async emptyState(record: RepositoryRecord): Promise<
+    { readonly kind: "not-empty" } | { readonly kind: "empty"; readonly identity: RepoIdentity; readonly branch?: string }
+  > {
+    const segments = record.identity.path.split("/");
+    const owner = segments[0] as string;
+    const name = segments[1] as string;
+    const body = JSON.stringify({ query: EMPTY_REPOSITORY_QUERY, variables: { owner, name } });
+    const response = await this.api.send("/graphql", {
+      method: "POST",
+      body,
+      contentType: "application/json",
+      accept: GITHUB_ACCEPT,
+      extraHeaders: this.headers(),
+      limit: MAX_REQUEST_BYTES,
+    }, "read");
+
+    const payload = asRecord(parseJsonBody(response, "read"), "空仓库状态");
+    const errors = payload["errors"];
+    if (errors !== undefined && errors !== null) {
+      const list = asArray(errors, "空仓库状态");
+      if (list.length > 0) throw graphqlReadFailure(list);
+    }
+    const data = payload["data"];
+    if (data === undefined || data === null) return { kind: "not-empty" };
+    const node = asRecord(data, "空仓库状态")["repository"];
+    if (node === undefined || node === null) return { kind: "not-empty" };
+    if (typeof node !== "object" || Array.isArray(node)) return { kind: "not-empty" };
+    const repository = node as Record<string, unknown>;
+
+    // Both halves of the proof are required: `isEmpty === true` alone would
+    // also describe a repository whose default branch merely could not be
+    // read, so the branch ref must also be explicitly present and null.
+    if (repository["isEmpty"] !== true) return { kind: "not-empty" };
+    if (!Object.prototype.hasOwnProperty.call(repository, "defaultBranchRef")) return { kind: "not-empty" };
+    if (repository["defaultBranchRef"] !== null) return { kind: "not-empty" };
+
+    // Tie the answer to the repository the REST record identified, so a
+    // mismatched, relayed or stale answer can never pass as proof.
+    if (repository["isPrivate"] !== record.identity.private) return { kind: "not-empty" };
+    const nameWithOwner = repository["nameWithOwner"];
+    if (typeof nameWithOwner !== "string") return { kind: "not-empty" };
+    if (nameWithOwner.toLowerCase() !== record.identity.path.toLowerCase()) return { kind: "not-empty" };
+    if (!sameRepositoryId(repository, record)) return { kind: "not-empty" };
+
+    // Only the platform's configured default branch may be seeded: creating an
+    // arbitrary branch would race with another device doing the same.
+    const branch = safeBranchName(record.defaultBranch);
+    return branch === undefined
+      ? { kind: "empty", identity: record.identity }
+      : { kind: "empty", identity: record.identity, branch };
+  }
+
   async publish(
     snapshot: RemoteSnapshot,
     changes: readonly RemoteChange[],
     id: string,
+    beforeSend?: () => void,
   ): Promise<Publication> {
     const transaction = assertTransactionId(id);
     if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能发布。");
@@ -214,6 +472,7 @@ class GithubRepository implements RemoteRepository {
     const response = await this.api.send("/graphql", {
       method: "POST",
       body,
+      beforeSend,
       contentType: "application/json",
       accept: GITHUB_ACCEPT,
       extraHeaders: this.headers(),
@@ -323,7 +582,7 @@ class GithubRepository implements RemoteRepository {
     plan: PlannedChangeSet,
     transaction: string,
   ): Record<string, unknown> {
-    const headline = "Universal Gitless Sync";
+    const headline = "chore(sync): apply vault changes";
     const body = transactionTrailer(transaction);
     if (!hasExactTransactionTrailer(`${headline}\n\n${body}`, transaction)) {
       throw new SyncError("local", "提交消息缺少事务标记。");
@@ -353,6 +612,11 @@ class GithubRepository implements RemoteRepository {
   }
 
   private async identity(): Promise<RepoIdentity> {
+    return (await this.repositoryRecord()).identity;
+  }
+
+  /** The REST repository record plus the fields the empty-state proof needs. */
+  private async repositoryRecord(): Promise<RepositoryRecord> {
     const response = await this.api.send(this.repoBase, {
       accept: GITHUB_ACCEPT,
       extraHeaders: this.headers(),
@@ -372,11 +636,18 @@ class GithubRepository implements RemoteRepository {
       // no longer the configured one needs an explicit rebind, not a guess.
       throw new SyncError("conflict", "仓库地址与远端不一致，可能已重命名或迁移，请重新绑定。");
     }
+    // Both are optional metadata: an empty repository still carries a
+    // configured default branch, but absence just means "no empty proof".
+    const nodeId = typeof body["node_id"] === "string" && body["node_id"].length > 0
+      ? (body["node_id"] as string)
+      : undefined;
+    const defaultBranch = typeof body["default_branch"] === "string"
+      ? safeBranchName(body["default_branch"])
+      : undefined;
     return {
-      id: String(id),
-      path,
-      private: isPrivate,
-      webUrl: webUrlFor(this.config, path),
+      identity: { id: String(id), path, private: isPrivate, webUrl: webUrlFor(this.config, path) },
+      nodeId,
+      defaultBranch,
     };
   }
 
@@ -490,6 +761,59 @@ class GithubRepository implements RemoteRepository {
     if (!path.startsWith(`${prefix}/`)) return null;
     const relative = path.slice(prefix.length + 1);
     return relative.length === 0 ? null : relative;
+  }
+}
+
+/**
+ * A branch name is only accepted from the platform when it is a plain, safe ref
+ * name. Anything unusual is treated as "no usable branch", never as a value to
+ * build a request from.
+ */
+function safeBranchName(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value.length === 0 || value.length > 255) return undefined;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0020\u007f~^:?*[\]\\]/.test(value)) return undefined;
+  if (value.startsWith("/") || value.endsWith("/") || value.includes("//") || value.includes("..")) return undefined;
+  if (value.startsWith("-") || value.endsWith(".lock") || value.endsWith(".")) return undefined;
+  if (value === "@") return undefined;
+  return value;
+}
+
+/**
+ * Cross-check the GraphQL node against the REST record. The GraphQL `id` is the
+ * node id and `databaseId` the numeric id; either matching the REST record is
+ * enough, but one of them must match — otherwise the answer describes a
+ * different repository.
+ */
+function sameRepositoryId(node: Record<string, unknown>, record: RepositoryRecord): boolean {
+  const graphqlId = typeof node["id"] === "string" ? node["id"] : "";
+  if (record.nodeId !== undefined && graphqlId === record.nodeId) return true;
+  const databaseId = node["databaseId"];
+  if (typeof databaseId === "number" && Number.isSafeInteger(databaseId) && databaseId > 0) {
+    if (String(databaseId) === record.identity.id) return true;
+  }
+  return false;
+}
+
+/** Definite read-side GraphQL failures; anything else yields no empty proof. */
+function graphqlReadFailure(errors: readonly unknown[]): SyncError {
+  const record = typeof errors[0] === "object" && errors[0] !== null
+    ? (errors[0] as Record<string, unknown>)
+    : {};
+  const type = typeof record["type"] === "string" ? record["type"] : "";
+  switch (type) {
+    case "UNAUTHENTICATED":
+      return new SyncError("auth", "授权已失效，请重新登录。");
+    case "FORBIDDEN":
+    case "INSUFFICIENT_SCOPES":
+      return new SyncError("permission", "当前授权没有访问该仓库的权限。");
+    case "NOT_FOUND":
+      return new SyncError("not-found", "仓库不存在或无法访问。");
+    case "RATE_LIMITED":
+      return new SyncError("rate-limit", "请求过于频繁，请稍后再试。");
+    default:
+      return new SyncError("protocol", "服务器返回的数据无法识别（空仓库状态）。");
   }
 }
 

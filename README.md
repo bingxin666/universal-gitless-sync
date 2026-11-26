@@ -9,7 +9,7 @@ OAuth-only vault sync for Obsidian desktop and mobile. The first version support
 | Provider | Sign-in | Downloads | Uploads |
 |---|---|---|---|
 | GitHub.com | GitHub App Device Flow | Fixed branch snapshot | One conditional commit, rejected if the target head changed |
-| GitLab.com / self-managed (17.9+, enabled Device Grant) | Public OAuth application Device Flow | Fixed branch snapshot | A new `ugs-sync/…` review branch, then **you** open and merge an MR in GitLab; never a direct write to the target branch |
+| GitLab.com / self-managed (17.9+, enabled Device Grant) | Public OAuth application Device Flow | Fixed branch snapshot | A new `ugs-sync/…` review branch, then **you** open and merge an MR in GitLab. Ordinary uploads never write directly to the target branch. |
 
 ## Install a local build
 
@@ -24,7 +24,9 @@ Copy `main.js`, `manifest.json`, and `styles.css` to `<vault>/<Obsidian config f
 
 ## Connect with OAuth
 
-Initialize your private repository with a README or another first commit. Enter the existing target branch (for example `main`), not a Git URL. The default sync prefix is `vault`, so unrelated repository files such as the root README stay out of the vault. Use an empty prefix only if the entire repository is meant to be managed.
+Create a dedicated private repository on the forge and enter its repository path and target branch (usually `main`), not a Git URL. The default sync prefix is `vault`, so unrelated root files such as a README stay out of the vault. Use an empty prefix only if the entire repository is meant to be managed.
+
+**Completely empty repositories:** You do not need to add a README first. After OAuth, the plugin verifies that the configured repository has no branches, then asks you once to initialize it. The initial commit creates only the fixed hidden file `.universal-gitless-sync`; no note is uploaded until you apply the separate sync preview. The selected branch must match the forge's initial/default branch. A missing or incorrect branch in an already initialized repository is never auto-created. A public or read-only repository, an unverified empty state, or a branch rule rejecting the first commit requires initialization on the forge. If the response is lost, reopen the preview; it checks the branch before offering any action. The check and create-only write are separate requests: if another tool initializes the target branch in between, the forge can append the harmless marker without overwriting any existing content. The plugin does not accept a non-root response as a successful first commit. Ordinary GitLab uploads still use the review branch, not this initialization path.
 
 ### GitHub.com
 
@@ -42,11 +44,15 @@ Initialize your private repository with a README or another first commit. Enter 
 
 Use the ribbon or the **Preview and sync** command. Inspect paths before confirming the current batch. Sync is manual and foreground-only. It reads a complete inventory pinned to a commit and maintains per-path baselines on the local device. At first connection, equal paths are registered, unambiguous new files can be transferred, and differing paths on both ends are conflicts.
 
-- A conflict never picks a winner automatically. Compare your vault copy and the remote version and resolve them manually. An open Markdown note can be skipped; close its editor before applying a remote update.
+- A conflict never picks a winner automatically. Compare your vault copy and the remote version and resolve them manually. Downloads skip open Markdown tabs and recheck the saved bytes inside Obsidian's guarded write. Uploads use a snapshot of saved file bytes: an edit made after the request starts remains local and is compared on the next run.
 - It does not delete local files. A few remote deletes can be explicitly selected from the preview after a baseline exists; bulk or all-file deletion stays blocked. Renames are not first-class operations in this MVP.
 - Markdown (`.md`), `.txt`, and ordinary image/PDF attachments are in scope. Hidden and application-config directories, repository metadata, workflows, unsupported Git object modes, and LFS pointers are excluded/blocked. Attachments can be added; existing attachments are not overwritten on pull. Existing text is only updated when safe byte-exact UTF-8 and Obsidian's guarded write are available.
 - The initial budgets are 5 MiB per file, up to 50 changes per individual batch, and 5,000 managed files. Larger changes need multiple previews. No archive, submodules, Git LFS, background tasks, or automatic merge are provided. Don't run another automatic sync against the same vault.
 - If a write timed out, reopen the preview: there is a device-local transaction record, and the plugin checks for a matching commit rather than resending. If positive evidence is unavailable, writes stay blocked. Do not erase the record to re-send blindly. A known GitLab review can be detached after it is handled manually; detaching never deletes the review branch.
+
+### Planned automatic sync
+
+The current build still requires manual confirmation for note sync. The intended default after onboarding is foreground auto-sync: reset a short upload timer on each save, then upload saved snapshots in one commit per bounded batch; no change means no commit. Check for remote changes separately so typing does not stop downloads to other notes. Do not force-save editor buffers or overwrite open notes. Treat divergent edits as conflicts, not as last-write-wins. Before enabling auto-upload by default, unresolved writes need a visible recovery path; they must not be silently replayed. GitLab review mode is not unattended target-branch sync. See [Obsidian Git's quiet-period setting](https://publish.obsidian.md/git-doc/Features), [Obsidian Sync's conflict options](https://help.obsidian.md/sync/troubleshoot#conflict-resolution-options), and [Syncthing's watcher batching](https://docs.syncthing.net/users/syncing.html#scanning).
 
 ## Privacy and network use
 

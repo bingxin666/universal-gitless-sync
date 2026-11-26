@@ -15,12 +15,14 @@ import type { HttpResponse, Transport } from "../model";
 export type RequestPhase = "read" | "write";
 
 export interface ApiInit {
-  readonly method?: "GET" | "POST" | "HEAD";
+  readonly method?: "GET" | "POST" | "PUT" | "HEAD";
   readonly body?: string;
   readonly accept?: string;
   readonly contentType?: string;
   readonly limit?: number;
   readonly extraHeaders?: Readonly<Record<string, string>>;
+  /** Runs after token acquisition, just before transport. A thrown guard means no send. */
+  readonly beforeSend?: () => void;
 }
 
 const DEFAULT_LIMIT = MAX_RESPONSE_BYTES;
@@ -45,7 +47,9 @@ export function classifyStatus(status: number, response: HttpResponse, phase: Re
   if (status === 403) return new SyncError("permission", "当前账号没有访问该仓库的权限。");
   if (status === 404) return new SyncError("not-found", "仓库、分支或对象不存在。");
   if (status === 409) return new SyncError("conflict", "远端内容已变化，请重新同步。");
-  if (status === 422) return new SyncError("conflict", "远端拒绝了这次变更。");
+  if (status === 422 || (status === 400 && phase === "write")) {
+    return new SyncError("conflict", "远端拒绝了这次写入，请检查分支状态、权限和提交限制。");
+  }
   if (status === 413) return new SyncError("limit", "请求内容超过远端允许的大小。");
   if (status === 408) {
     // A request timeout may still have been executed by the server.
@@ -107,6 +111,7 @@ export class ApiClient {
     };
     if (init.contentType !== undefined) headers["content-type"] = init.contentType;
     const method = init.method ?? "GET";
+    init.beforeSend?.();
 
     let response: HttpResponse;
     try {
