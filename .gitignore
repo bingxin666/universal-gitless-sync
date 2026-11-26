@@ -1,0 +1,13 @@
+node_modules/
+main.js
+main.js.map
+coverage/
+dist/
+*.tgz
+*.log
+.env
+.env.*
+data.json
+.DS_Store
+Thumbs.db
+.obsidian/

@@ -1,0 +1,527 @@
+import {
+  MAX_BATCH_FILES,
+  MAX_FILE_BYTES,
+  MAX_REQUEST_BYTES,
+  MAX_TREE_ENTRIES,
+  SyncError,
+  header,
+} from "../model";
+import type {
+  Connection,
+  HttpResponse,
+  Publication,
+  RemoteChange,
+  RemoteEntry,
+  RemoteRepository,
+  RemoteSnapshot,
+  RepoIdentity,
+  Transport,
+} from "../model";
+import { ApiClient, unknownWrite } from "./http";
+import type { RequestPhase } from "./http";
+import { planChanges } from "./changes";
+import type { PlannedChangeSet } from "./changes";
+import type { ProviderConfig } from "./config";
+import { normalizeConnection, webUrlFor } from "./config";
+import {
+  asArray,
+  asNumber,
+  asRecord,
+  asString,
+  assertObjectId,
+  assertReadableSize,
+  assertTransactionId,
+  encodeBase64,
+  encodeUtf8,
+  hasExactTransactionTrailer,
+  joinRepoPath,
+  optionalNumber,
+  protocolError,
+  serverObjectId,
+  serverPath,
+  transactionTrailer,
+  verifyBlobBytes,
+} from "./support";
+
+/**
+ * GitLab.com / self-managed adapter.
+ *
+ * Reads are pinned to a full commit sha and paged defensively. Writes never
+ * touch the configured branch: they go to a deterministic `ugs-sync/<txn>`
+ * staging branch created from the pinned head with `force: false`, and the
+ * user merges through a fixed merge-request link on the configured instance.
+ */
+
+/** Page size for tree paging; GitLab caps this endpoint at 100. */
+const TREE_PAGE_SIZE = 100;
+/** Hard bound so a misbehaving instance cannot stream pages forever. */
+const TREE_MAX_PAGES = Math.ceil(MAX_TREE_ENTRIES / TREE_PAGE_SIZE) + 2;
+/** Bounded publication scan; one extra page beyond the tree budget is enough. */
+const PUBLICATION_SCAN_PAGE_SIZE = 50;
+const BLOB_RESPONSE_LIMIT = MAX_FILE_BYTES + 64 * 1024;
+
+export const GITLAB_STAGING_PREFIX = "ugs-sync/";
+
+interface GitLabTreeEntry {
+  readonly path: string;
+  readonly mode: string;
+  readonly type: string;
+  readonly oid: string;
+  readonly size?: number;
+}
+
+function parseJsonBody(response: HttpResponse, phase: RequestPhase): unknown {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(response.bytes);
+    return JSON.parse(text) as unknown;
+  } catch {
+    if (phase === "write") throw unknownWrite();
+    throw protocolError("JSON 内容");
+  }
+}
+
+function treeEntry(value: unknown): GitLabTreeEntry {
+  const record = asRecord(value, "目录条目");
+  const type = asString(record["type"], "条目类型");
+  if (type !== "blob" && type !== "tree" && type !== "commit") throw protocolError("条目类型");
+  return {
+    path: serverPath(record["path"], "条目路径"),
+    mode: asString(record["mode"], "文件模式"),
+    type,
+    oid: serverObjectId(record["id"], "条目对象"),
+    size: optionalNumber(record["size"], "条目大小"),
+  };
+}
+
+function classify(type: string, mode: string): RemoteEntry["kind"] {
+  if (type !== "blob") return "unsupported";
+  // 100755 (executable) and 120000 (symlink) cannot be rewritten without
+  // silently changing the mode, so they are reported as unsupported.
+  return mode === "100644" ? "file" : "unsupported";
+}
+
+/**
+ * Parses `Link: <url>; rel="next"`, keeping only a page number when the URL is
+ * on the fixed API origin, on the exact expected path, pinned to the same ref
+ * and carrying nothing but the pagination query keys we set ourselves.
+ */
+export function parseNextPageFromLink(
+  link: string | undefined,
+  apiOrigin: string,
+  expectedPath: string,
+  pinnedRef: string,
+): number | undefined {
+  if (link === undefined || link.length === 0 || link.length > 8192) return undefined;
+  const allowed = new Set(["ref", "per_page", "page", "recursive", "path", "pagination", "id", "with_last_commit"]);
+  for (const part of link.split(",")) {
+    const sections = part.split(";");
+    const rawTarget = (sections[0] ?? "").trim();
+    if (!rawTarget.startsWith("<") || !rawTarget.endsWith(">")) continue;
+    const relations = sections.slice(1).map((item) => item.trim().toLowerCase().replace(/\s+/g, ""));
+    if (!relations.includes('rel="next"')) continue;
+
+    let url: URL;
+    try {
+      url = new URL(rawTarget.slice(1, -1));
+    } catch {
+      return undefined;
+    }
+    if (url.protocol !== "https:" || url.origin !== apiOrigin) return undefined;
+    if (url.pathname !== expectedPath) return undefined;
+    if (url.username !== "" || url.password !== "" || url.hash !== "") return undefined;
+    for (const key of url.searchParams.keys()) {
+      if (!allowed.has(key)) return undefined;
+    }
+    if (url.searchParams.get("ref") !== pinnedRef) return undefined;
+    const page = url.searchParams.get("page");
+    if (page === null || !/^[1-9][0-9]{0,5}$/.test(page)) return undefined;
+    return Number(page);
+  }
+  return undefined;
+}
+
+class GitlabRepository implements RemoteRepository {
+  readonly mode = "review" as const;
+
+  private readonly api: ApiClient;
+  private readonly config: ProviderConfig;
+  private readonly apiOrigin: string;
+  private projectNumericId: string | null = null;
+  private projectIdentity: RepoIdentity | null = null;
+
+  constructor(config: ProviderConfig, transport: Transport, getAccessToken: () => Promise<string>) {
+    this.config = config;
+    this.api = new ApiClient({ transport, getAccessToken, origin: config.apiBase });
+    this.apiOrigin = new URL(config.apiBase).origin;
+  }
+
+  async snapshot(oid?: string): Promise<RemoteSnapshot> {
+    const repository = await this.identity(true);
+    const head = oid === undefined ? await this.branchHead() : assertObjectId(oid, "快照提交");
+    if (oid !== undefined) {
+      // A pinned snapshot must still resolve to a real commit on this project.
+      const project = await this.requireProject();
+      const commit = await this.readCommit(project, head);
+      if (commit === null) throw new SyncError("not-found", "指定的提交不存在。");
+    }
+    const entries = await this.treeEntries(head);
+    return { repository, head, entries };
+  }
+
+  async read(entry: RemoteEntry): Promise<Uint8Array> {
+    if (entry.kind !== "file") throw new SyncError("local", "该远端对象类型不支持读取。");
+    assertReadableSize(entry);
+    const id = assertObjectId(entry.oid, "文件对象");
+    const project = await this.requireProject();
+    const response = await this.api.send(`${project}/repository/blobs/${id}/raw`, {
+      accept: "application/octet-stream",
+      limit: BLOB_RESPONSE_LIMIT,
+    }, "read");
+    const contentType = (header(response, "content-type") ?? "").toLowerCase();
+    if (contentType.includes("json")) {
+      // The raw endpoint returns bytes. A JSON envelope means an error page or a
+      // transcoding file API, and neither is safe as byte-level content.
+      throw protocolError("文件内容类型");
+    }
+    verifyBlobBytes(entry, response.bytes);
+    return response.bytes;
+  }
+
+  async publish(
+    snapshot: RemoteSnapshot,
+    changes: readonly RemoteChange[],
+    id: string,
+  ): Promise<Publication> {
+    const transaction = assertTransactionId(id);
+    if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能发布。");
+
+    const repository = await this.identity(true);
+    if (repository.id !== snapshot.repository.id) {
+      throw new SyncError("conflict", "远端仓库身份已变化，请重新绑定后再同步。");
+    }
+    if (!repository.private) {
+      throw new SyncError("permission", "只允许向私有仓库发布内容。");
+    }
+
+    const plan = planChanges(snapshot, changes, this.config.prefix);
+    const project = await this.requireProject();
+    const staged = stagingBranch(transaction);
+
+    // The staging branch name is deterministic: an existing branch means an
+    // earlier attempt may already have succeeded. Verify it instead of forcing.
+    const existing = await this.findStagedPublication(project, staged, transaction, snapshot.head);
+    if (existing !== null) return this.reviewPublication(existing, staged);
+
+    const body = JSON.stringify({
+      branch: staged,
+      start_sha: snapshot.head,
+      commit_message: commitMessage(transaction),
+      force: false,
+      actions: this.actions(plan),
+    });
+    // Measure the serialised request in UTF-8 bytes: `String.length` counts
+    // UTF-16 units and would under-report non-ASCII paths and base64 boundaries.
+    if (encodeUtf8(body).length > MAX_REQUEST_BYTES) {
+      throw new SyncError("limit", "提交请求超过大小上限。");
+    }
+
+    const response = await this.api.send(`${project}/repository/commits`, {
+      method: "POST",
+      body,
+      contentType: "application/json",
+      limit: MAX_REQUEST_BYTES,
+    }, "write");
+
+    const record = asRecord(parseJsonBody(response, "write"), "提交结果");
+    const oid = serverObjectId(record["id"], "提交对象");
+    const parents = asArray(record["parent_ids"], "提交父对象");
+    if (parents.length !== 1 || serverObjectId(parents[0], "父提交") !== snapshot.head ||
+      !hasExactTransactionTrailer(asString(record["message"], "提交消息"), transaction)) {
+      throw unknownWrite("已收到暂存提交响应，但父提交或事务标记不符；保留恢复记录。");
+    }
+    return this.reviewPublication(oid, staged);
+  }
+
+  async findPublication(id: string, parent: string, repositoryId: string): Promise<Publication | null> {
+    const transaction = assertTransactionId(id);
+    const expectedParent = assertObjectId(parent, "父提交");
+    if (typeof repositoryId !== "string" || repositoryId.length === 0) return null;
+
+    const repository = await this.identity();
+    if (repository.id !== repositoryId) return null;
+
+    const project = await this.requireProject();
+    const staged = stagingBranch(transaction);
+    const found = await this.findStagedPublication(project, staged, transaction, expectedParent);
+    return found === null ? null : this.reviewPublication(found, staged);
+  }
+
+  async isAncestor(ancestor: string, head: string, repositoryId: string): Promise<boolean> {
+    const older = assertObjectId(ancestor, "历史提交");
+    const newer = assertObjectId(head, "目标提交");
+    if ((await this.identity()).id !== repositoryId) return false;
+    if (older === newer) return true;
+    const project = await this.requireProject();
+    try {
+      const response = await this.api.send(`${project}/repository/merge_base?refs%5B%5D=${older}&refs%5B%5D=${newer}`, {}, "read");
+      const record = asRecord(parseJsonBody(response, "read"), "共同祖先");
+      return serverObjectId(record["id"], "共同祖先") === older;
+    } catch (error) {
+      if (error instanceof SyncError && error.code === "not-found") return false;
+      throw error;
+    }
+  }
+
+  private reviewPublication(oid: string, staged: string): Publication {
+    const query =
+      "?merge_request%5Bsource_branch%5D=" + encodeURIComponent(staged) +
+      "&merge_request%5Btarget_branch%5D=" + encodeURIComponent(this.config.branch);
+    return {
+      mode: "review",
+      oid,
+      reviewUrl: `${this.projectWebUrl()}/-/merge_requests/new${query}`,
+    };
+  }
+
+  /**
+   * Positive evidence only: a commit on the deterministic staging branch whose
+   * trailer is exactly the transaction id and whose first parent is `parent`.
+   */
+  private async findStagedPublication(
+    project: string,
+    staged: string,
+    transaction: string,
+    parent: string,
+  ): Promise<string | null> {
+    const branchCommit = await this.readBranch(project, staged);
+    if (branchCommit === null) return null;
+
+    const direct = await this.confirmCommit(project, branchCommit, transaction, parent);
+    if (direct !== null) return direct;
+
+    // The branch may carry later commits; scan one bounded page of its history.
+    const query = `?ref_name=${encodeURIComponent(staged)}&per_page=${PUBLICATION_SCAN_PAGE_SIZE}`;
+    const response = await this.api.send(`${project}/repository/commits${query}`, {}, "read");
+    const list = asArray(parseJsonBody(response, "read"), "提交列表");
+    for (const value of list) {
+      const record = asRecord(value, "提交条目");
+      const oid = serverObjectId(record["id"], "提交对象");
+      if (oid === branchCommit) continue;
+      const found = await this.confirmCommit(project, oid, transaction, parent);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+
+  private async readBranch(project: string, branch: string): Promise<string | null> {
+    const path = `${project}/repository/branches/${encodeURIComponent(branch)}`;
+    try {
+      const response = await this.api.send(path, {}, "read");
+      const record = asRecord(parseJsonBody(response, "read"), "分支信息");
+      const commit = asRecord(record["commit"], "分支提交");
+      return serverObjectId(commit["id"], "分支提交");
+    } catch (error) {
+      if (error instanceof SyncError && error.code === "not-found") return null;
+      throw error;
+    }
+  }
+
+  private async readCommit(project: string, oid: string): Promise<Record<string, unknown> | null> {
+    try {
+      const response = await this.api.send(`${project}/repository/commits/${oid}`, {}, "read");
+      const record = asRecord(parseJsonBody(response, "read"), "提交内容");
+      return serverObjectId(record["id"], "提交对象") === oid ? record : null;
+    } catch (error) {
+      if (error instanceof SyncError && error.code === "not-found") return null;
+      throw error;
+    }
+  }
+
+  private async confirmCommit(
+    project: string,
+    oid: string,
+    transaction: string,
+    parent: string,
+  ): Promise<string | null> {
+    const record = await this.readCommit(project, oid);
+    if (record === null) return null;
+    if (!hasExactTransactionTrailer(asString(record["message"], "提交消息"), transaction)) return null;
+    const parents = asArray(record["parent_ids"], "提交父对象");
+    if (parents.length === 0) return null;
+    if (serverObjectId(parents[0], "父提交") !== parent) return null;
+    return oid;
+  }
+
+  private actions(plan: PlannedChangeSet): readonly Record<string, string>[] {
+    const total = plan.writes.length + plan.deletes.length;
+    if (total > MAX_BATCH_FILES) throw new SyncError("limit", `单批变更不能超过 ${MAX_BATCH_FILES} 项。`);
+    const prefix = this.config.prefix;
+    const actions: Record<string, string>[] = [];
+    for (const write of plan.writes) {
+      actions.push({
+        // `create` fails on an existing path and `update` fails on a new one,
+        // so the action must reflect what the pinned snapshot showed.
+        action: write.exists ? "update" : "create",
+        file_path: joinRepoPath(prefix, write.path),
+        content: encodeBase64(write.bytes),
+        encoding: "base64",
+      });
+    }
+    for (const deletion of plan.deletes) {
+      actions.push({ action: "delete", file_path: joinRepoPath(prefix, deletion.path) });
+    }
+    return actions;
+  }
+
+  private async identity(refresh = false): Promise<RepoIdentity> {
+    if (this.projectIdentity !== null && !refresh) return this.projectIdentity;
+
+    // Re-resolve the configured name before preview and before any upload. A
+    // numeric ID alone cannot detect name reuse, migration or visibility changes.
+    const response = await this.api.send(`/projects/${this.config.repositoryEncoded}`, {}, "read");
+    const body = asRecord(parseJsonBody(response, "read"), "仓库信息");
+    const id = asNumber(body["id"], "仓库 ID");
+    if (id <= 0) throw protocolError("仓库 ID");
+    const visibility = asString(body["visibility"], "仓库可见性");
+    const pathWithNamespace = asString(body["path_with_namespace"], "仓库路径");
+    if (pathWithNamespace.toLowerCase() !== this.config.repository.toLowerCase()) {
+      throw new SyncError("conflict", "仓库地址与远端不一致，可能已重命名或迁移，请重新绑定。");
+    }
+
+    this.projectNumericId = String(id);
+    this.projectIdentity = {
+      id: this.projectNumericId,
+      path: pathWithNamespace,
+      private: visibility === "private",
+      webUrl: webUrlFor(this.config, pathWithNamespace),
+    };
+    return this.projectIdentity;
+  }
+
+  private async requireProject(): Promise<string> {
+    await this.identity();
+    if (this.projectNumericId === null) throw protocolError("仓库 ID");
+    return `/projects/${this.projectNumericId}`;
+  }
+
+  private projectWebUrl(): string {
+    return this.projectIdentity?.webUrl ?? webUrlFor(this.config, this.config.repository);
+  }
+
+  private async branchHead(): Promise<string> {
+    const project = await this.requireProject();
+    const branch = await this.readBranch(project, this.config.branch);
+    if (branch === null) throw new SyncError("not-found", "目标分支不存在，或仓库尚未初始化。");
+    return branch;
+  }
+
+  private async treeEntries(head: string): Promise<ReadonlyMap<string, RemoteEntry>> {
+    const project = await this.requireProject();
+    const entries = new Map<string, RemoteEntry>();
+    const seenPages = new Set<string>();
+    let page = 1;
+    let promised = false;
+
+    for (;;) {
+      if (page > TREE_MAX_PAGES) throw new SyncError("limit", "目录分页超过上限，已停止同步。");
+      const path = `${project}/repository/tree` + pageQuery(head, page);
+      const response = await this.api.send(path, { accept: "application/json" }, "read");
+      const list = asArray(parseJsonBody(response, "read"), "目录内容");
+
+      if (list.length === 0) {
+        // A page promised by the paging indicators arrived empty: the walk is
+        // incomplete, so refuse instead of reporting an empty/short tree.
+        if (promised) throw new SyncError("protocol", "目录分页缺少内容，已停止同步。");
+        return entries;
+      }
+
+      const firstItem = treeEntry(list[0]);
+      // Different paths can legitimately share an identical first blob/tree hash.
+      const signature = firstItem.path;
+      if (seenPages.has(signature)) throw new SyncError("protocol", "目录分页重复，已停止同步。");
+      seenPages.add(signature);
+
+      for (const value of list) {
+        const item = value === list[0] ? firstItem : treeEntry(value);
+        if (item.type === "tree") continue;
+        const relative = stripPrefix(item.path, this.config.prefix);
+        if (relative === null) continue;
+        if (entries.size >= MAX_TREE_ENTRIES) throw new SyncError("limit", "文件数量超过同步上限。");
+        if (entries.has(relative)) throw protocolError("目录条目重复");
+        // A size above the sync budget stays recorded: `read` then refuses
+        // early instead of downloading a file the engine cannot store.
+        const size = item.size;
+        entries.set(relative, { path: relative, oid: item.oid, kind: classify(item.type, item.mode), size });
+      }
+
+      const next = this.nextPage(response, path, head, page);
+      if (next !== undefined) {
+        announcedPageOk(next, page);
+        promised = true;
+        page = next;
+        continue;
+      }
+
+      // A proxy can hide paging headers or lower the page size. Without
+      // an explicit terminal X-Next-Page, prove the end using an empty page.
+      if (header(response, "x-next-page")?.trim() === "") return entries;
+      promised = false;
+      page += 1;
+    }
+  }
+
+  private nextPage(response: HttpResponse, expectedPath: string, head: string, page: number): number | undefined {
+    const nextHeader = header(response, "x-next-page")?.trim();
+    if (nextHeader !== undefined && nextHeader.length > 0) {
+      if (!/^[1-9][0-9]{0,5}$/.test(nextHeader)) {
+        throw new SyncError("protocol", "目录分页游标异常，已停止同步。");
+      }
+      return Number(nextHeader);
+    }
+    return parseNextPageFromLink(header(response, "link"), this.apiOrigin, expectedPath, head);
+  }
+}
+
+function announcedPageOk(next: number, current: number): void {
+  if (next !== current + 1) throw new SyncError("protocol", "目录分页游标异常，已停止同步。");
+}
+
+function pageQuery(head: string, page: number): string {
+  return `?ref=${encodeURIComponent(head)}&recursive=true&per_page=${TREE_PAGE_SIZE}&page=${page}`;
+}
+
+function stagingBranch(transaction: string): string {
+  const branch = `${GITLAB_STAGING_PREFIX}${transaction}`;
+  if (branch.length > 255) throw new SyncError("local", "暂存分支名过长。");
+  return branch;
+}
+
+function commitMessage(transaction: string): string {
+  return `Universal Gitless Sync\n\n${transactionTrailer(transaction)}`;
+}
+
+function stripPrefix(path: string, prefix: string): string | null {
+  if (prefix.length === 0) return path;
+  if (!path.startsWith(`${prefix}/`)) return null;
+  const relative = path.slice(prefix.length + 1);
+  return relative.length === 0 ? null : relative;
+}
+
+/** Escapes a branch name for a GitLab path segment (slashes included). */
+export function encodeRef(ref: string): string {
+  return encodeURIComponent(ref);
+}
+
+export function gitlabStagingBranchName(transaction: string): string {
+  return stagingBranch(transaction);
+}
+
+export function createGitlabRepository(
+  connection: Connection,
+  transport: Transport,
+  getAccessToken: () => Promise<string>,
+): RemoteRepository {
+  const config = normalizeConnection(connection);
+  if (config.provider !== "gitlab") throw new SyncError("local", "内部提供者不匹配。");
+  return new GitlabRepository(config, transport, getAccessToken);
+}

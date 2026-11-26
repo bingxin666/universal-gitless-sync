@@ -1,0 +1,10 @@
+{
+  "id": "universal-gitless-sync",
+  "name": "Universal Gitless Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.11.5",
+  "description": "Sync your vault with GitHub or GitLab over OAuth, without installing Git.",
+  "author": "bingxin666",
+  "authorUrl": "https://github.com/bingxin666",
+  "isDesktopOnly": false
+}

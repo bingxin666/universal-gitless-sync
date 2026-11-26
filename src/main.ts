@@ -1,0 +1,435 @@
+import { Modal, Notice, Platform, Plugin, PluginSettingTab, Setting } from "obsidian";
+import type { App } from "obsidian";
+import { DeviceAuth } from "./auth";
+import type { DeviceSession } from "./auth";
+import { nextBatch, SyncEngine } from "./engine";
+import type { ApplyResult, Pending, SyncPlan } from "./engine";
+import { MAX_BATCH_FILES, SyncError } from "./model";
+import type { Connection } from "./model";
+import { createSyncRepository } from "./repository";
+import { DEFAULT_DRAFT, readDraft, validateConnection } from "./safety";
+import type { ConnectionDraft } from "./safety";
+import { bindingKeys, ObsidianCredentials, ObsidianState } from "./storage";
+import { ObsidianTransport } from "./transport";
+import { ObsidianVault } from "./vault";
+
+const PLUGIN_NAME = "Universal Gitless Sync";
+const DRAFT_KEY = "universal-gitless-sync-connection-v1";
+const EXPIRE_TICK_MS = 1_000;
+
+interface Runtime {
+  connection: Connection;
+  auth: DeviceAuth;
+  secrets: ObsidianCredentials;
+  state: ObsidianState;
+  engine: SyncEngine;
+  stop(): void;
+}
+
+function notice(error: unknown): string {
+  return error instanceof SyncError ? error.message : "操作失败。请检查 Obsidian、网络和 Vault 后重试。";
+}
+
+function appendLink(parent: HTMLElement, text: string, url: string): HTMLAnchorElement {
+  const link = parent.createEl("a", { text, href: url });
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  return link;
+}
+
+export default class UniversalGitlessSync extends Plugin {
+  draft: ConnectionDraft = { ...DEFAULT_DRAFT };
+  private runtime?: Runtime;
+  private boot?: Promise<Runtime>;
+  private modal?: Modal;
+  private loaded = false;
+  private wired = false;
+  busy = false;
+  settingsTab?: SyncSettings;
+
+  override onload(): void {
+    this.loaded = true;
+    this.draft = readDraft(this.app.loadLocalStorage(DRAFT_KEY));
+    this.settingsTab = new SyncSettings(this.app, this);
+    this.addSettingTab(this.settingsTab);
+    this.addRibbonIcon("refresh-cw", `${PLUGIN_NAME} — 预览同步`, () => { void this.openSync(); });
+    this.addCommand({ id: "preview-sync", name: "Preview and sync", callback: () => { void this.openSync(); } });
+    this.addCommand({ id: "connect-oauth", name: "Connect with OAuth", callback: () => { void this.connect(); } });
+    this.registerDomEvent(document, "visibilitychange", () => {
+      // Not a background sync scheduler. Completing an OAuth poll is handled by its modal.
+      if (document.visibilityState === "visible") this.settingsTab?.updateStatus();
+    });
+    this.app.workspace.onLayoutReady(() => { if (this.loaded) this.wired = true; });
+  }
+
+  override onunload(): void {
+    this.loaded = false;
+    this.wired = false;
+    this.modal?.close();
+    this.runtime?.stop();
+    this.runtime = undefined;
+  }
+
+  saveDraft(draft: ConnectionDraft): void {
+    if (this.busy || this.modal) throw new SyncError("local", "请先结束正在运行的连接或同步操作。");
+    const next = validateConnection(draft);
+    this.app.saveLocalStorage(DRAFT_KEY, next);
+    this.draft = { ...next };
+    this.runtime?.stop();
+    this.runtime = undefined;
+    this.boot = undefined;
+    this.settingsTab?.updateStatus();
+  }
+
+  async hasCredentials(): Promise<boolean> {
+    try { return Boolean(await (await this.getRuntime(false)).secrets.load()); }
+    catch { return false; }
+  }
+
+  async connect(): Promise<void> {
+    await this.run(async () => {
+      if (this.modal) throw new SyncError("local", "请先关闭当前对话框。");
+      const runtime = await this.getRuntime();
+      const modal = new DeviceModal(this.app, runtime.auth, runtime.connection, success => {
+        if (this.modal === modal) this.modal = undefined;
+        if (success) void this.validateAuthorized(runtime);
+        else this.settingsTab?.updateStatus();
+      });
+      this.modal = modal;
+      modal.open();
+    });
+  }
+
+  async openSync(): Promise<void> {
+    await this.run(async () => {
+      if (this.modal) throw new SyncError("local", "请先关闭当前对话框。");
+      const runtime = await this.getRuntime();
+      const plan = await runtime.engine.preview(() => this.suspended());
+      if (this.suspended()) throw new SyncError("cancelled", "已暂停。请回到 Obsidian 重新预览。");
+      const modal = new PreviewModal(this.app, this, runtime, plan, () => { if (this.modal === modal) this.modal = undefined; });
+      this.modal = modal;
+      modal.open();
+    });
+  }
+
+  async apply(runtime: Runtime, plan: SyncPlan, deletes: boolean): Promise<void> {
+    await this.run(async () => {
+      if (runtime !== this.runtime) throw new SyncError("conflict", "连接已变化，请重新预览。");
+      const result = await runtime.engine.apply(plan, { allowDeletes: deletes, suspended: () => this.suspended() });
+      this.showResult(result, runtime.connection);
+    });
+  }
+
+  async forgetReview(runtime: Runtime, pending: Pending): Promise<void> {
+    await this.run(async () => {
+      if (runtime !== this.runtime) return;
+      await runtime.engine.forgetReview(pending.id);
+      new Notice("已停止跟踪待审提交。远端分支和本地文件未被删除。");
+    });
+  }
+
+  async disconnect(): Promise<void> {
+    await this.run(async () => {
+      const runtime = await this.getRuntime(false);
+      await runtime.auth.disconnect();
+      new Notice("本机已断开；若要撤销平台授权，请在 Git 平台的应用设置中操作。", 6500);
+    });
+  }
+
+  async resetBaseline(): Promise<void> {
+    await this.run(async () => {
+      const runtime = await this.getRuntime(false);
+      // A lost response is not proof that the provider rejected a write.
+      let state;
+      try { state = await runtime.state.load(); } catch { /* explicit recovery of unreadable local state */ }
+      if (state?.pending) throw new SyncError("conflict", "有未确认或待审写入，不能重置基线。先重新预览核对远端。");
+      runtime.state.reset();
+      runtime.stop();
+      this.runtime = undefined;
+      new Notice("本机同步基线已重置。下次将按首次连接预览，不会推导删除。");
+    });
+  }
+
+  private async validateAuthorized(runtime: Runtime): Promise<void> {
+    await this.run(async () => {
+      if (runtime !== this.runtime) return;
+      const plan = await runtime.engine.preview(() => this.suspended());
+      new Notice(`OAuth 已连接：${plan.snapshot.repository.path} · 已读取目标分支。使用“Preview and sync”继续。`, 7000);
+    });
+  }
+
+  private async getRuntime(requireLayout = true): Promise<Runtime> {
+    if (!this.loaded || (requireLayout && !this.wired)) throw new SyncError("local", "请等待 Vault 加载完成。");
+    if (!this.app.secretStorage) throw new SyncError("config", "需要支持 SecretStorage 的 Obsidian 1.11.5 或更高版本。");
+    if (this.runtime) return this.runtime;
+    if (!this.boot) {
+      const connection = validateConnection(this.draft);
+      const current = this.draft;
+      const task = (async () => {
+        const keys = await bindingKeys(connection);
+        if (!this.loaded || current !== this.draft) throw new SyncError("cancelled", "连接已变化，请重试。");
+        const transport = new ObsidianTransport(connection);
+        const secrets = new ObsidianCredentials(this.app, `universal-gitless-sync-${keys.auth}`);
+        const auth = new DeviceAuth(connection, transport, secrets);
+        const state = new ObsidianState(this.app, connection, keys.state);
+        let stopped = false;
+        const repo = createSyncRepository(connection, transport, () => {
+          if (stopped) throw new SyncError("config", "连接已变化，未发起新请求。");
+          return auth.getAccessToken();
+        });
+        const engine = new SyncEngine(connection, repo, new ObsidianVault(this.app), state);
+        return (this.runtime = { connection, auth, secrets, state, engine,
+          stop: () => { stopped = true; auth.cancel(); engine.stop(); } });
+      })();
+      this.boot = task;
+      void task.then(() => { if (this.boot === task) this.boot = undefined; }, () => { if (this.boot === task) this.boot = undefined; });
+    }
+    return this.boot;
+  }
+
+  private suspended(): boolean { return !this.loaded || (Platform.isMobileApp && document.visibilityState !== "visible"); }
+
+  private async run(fn: () => Promise<void>): Promise<void> {
+    if (this.busy) { new Notice("已有同步或授权操作正在运行。"); return; }
+    this.busy = true;
+    try { await fn(); }
+    catch (error) { new Notice(notice(error), 7500); }
+    finally { this.busy = false; this.settingsTab?.updateStatus(); }
+  }
+
+  private showResult(result: ApplyResult, connection: Connection): void {
+    const sent = result.publication?.mode === "review" ? `待审分支已提交 ${result.uploaded} 项（尚未进入目标分支）` : `上传 ${result.uploaded} 项`;
+    new Notice(`已下载 ${result.pulled} 项，${sent}；跳过 ${result.skipped} 项，另有 ${result.more} 项待下次预览。`, 7500);
+    if (result.publication?.mode === "review" && result.publication.reviewUrl && !this.suspended()) {
+      const modal = new Modal(this.app);
+      modal.setTitle("GitLab 待审分支已创建");
+      modal.contentEl.createEl("p", { text: "请去 GitLab 审阅并合并；合并后重新预览。" });
+      const url = safeReviewUrl(result.publication.reviewUrl, connection);
+      if (url) appendLink(modal.contentEl, "在 GitLab 打开合并请求", url);
+      modal.onClose = () => { if (this.modal === modal) this.modal = undefined; };
+      this.modal = modal;
+      modal.open();
+    }
+  }
+}
+
+function safeReviewUrl(value: string, connection: Connection): string | undefined {
+  try {
+    const url = new URL(value), base = new URL(connection.baseUrl);
+    if (connection.provider !== "gitlab" || url.origin !== base.origin || url.username || url.password || url.hash ||
+      !url.pathname.startsWith(base.pathname.replace(/\/$/, "") + "/") || !url.pathname.endsWith("/-/merge_requests/new")) return undefined;
+    return url.href;
+  } catch { return undefined; }
+}
+
+class SyncSettings extends PluginSettingTab {
+  private status?: HTMLElement;
+  private revision = 0;
+  constructor(app: App, private readonly plugin: UniversalGitlessSync) { super(app, plugin); }
+
+  override display(): void {
+    const root = this.containerEl;
+    root.empty();
+    root.addClass("ugs-settings");
+    new Setting(root).setName(PLUGIN_NAME).setHeading();
+    root.createEl("p", { text: "仅支持 GitHub.com 和支持 Device Flow 的 GitLab。不接受 PAT、密码或 Client Secret。连接配置、OAuth 凭据和恢复日志不随 Vault 同步。" });
+    const draft = { ...this.plugin.draft };
+    new Setting(root).setName("服务平台").addDropdown(dropdown => dropdown
+      .addOption("github", "GitHub.com").addOption("gitlab", "GitLab")
+      .setValue(draft.provider).onChange(value => { draft.provider = value === "gitlab" ? "gitlab" : "github";
+        instance.settingEl.toggle(draft.provider === "gitlab"); }));
+    const instance = new Setting(root).setName("GitLab 实例地址").setDesc("允许 HTTPS 部署子路径；不要附上 /api/v4。")
+      .addText(text => text.setPlaceholder("https://gitlab.com").setValue(draft.baseUrl).onChange(v => { draft.baseUrl = v; }));
+    instance.settingEl.toggle(draft.provider === "gitlab");
+    new Setting(root).setName("仓库路径").setDesc("GitHub：owner/repo；GitLab：group/subgroup/project。")
+      .addText(text => text.setValue(draft.repository).onChange(v => { draft.repository = v; }));
+    new Setting(root).setName("目标分支").setDesc("仓库必须已初始化，例如创建时加入 README。")
+      .addText(text => text.setValue(draft.branch).onChange(v => { draft.branch = v; }));
+    new Setting(root).setName("仓库目录").setDesc("Vault 根映射到此相对目录。留空表示仓库根，默认 vault。")
+      .addText(text => text.setValue(draft.prefix).onChange(v => { draft.prefix = v; }));
+    new Setting(root).setName("OAuth Client ID").setDesc("仅填公开的应用标识。GitHub 使用启用了 Device Flow 的 GitHub App；GitLab 使用允许 device_code 的非机密应用。")
+      .addText(text => text.setValue(draft.clientId).onChange(v => { draft.clientId = v; }));
+    new Setting(root).setName("访问模式").setDesc("GitLab 的 REST 写权限需 api scope；只读仅请求 read_api。公开仓库始终禁止上传。")
+      .addDropdown(d => d.addOption("write", "读写（GitLab 写待审分支）").addOption("read", "只读")
+        .setValue(draft.access).onChange(v => { draft.access = v === "read" ? "read" : "write"; }));
+    new Setting(root).addButton(button => button.setButtonText("保存连接").onClick(() => {
+      try { this.plugin.saveDraft(draft); new Notice("本机连接已保存。"); }
+      catch (error) { new Notice(notice(error)); }
+    })).addButton(button => button.setButtonText("保存并授权").setCta().onClick(() => {
+      try { this.plugin.saveDraft(draft); void this.plugin.connect(); }
+      catch (error) { new Notice(notice(error)); }
+    }));
+    this.status = root.createEl("p", { cls: "ugs-status", text: "正在检查本机授权…" });
+    this.updateStatus();
+    new Setting(root).addButton(button => button.setButtonText("预览同步").onClick(() => { void this.plugin.openSync(); }))
+      .addButton(button => button.setButtonText("断开本机授权").onClick(() => { void this.plugin.disconnect(); }));
+    new Setting(root).setName("重置本机同步基线").setDesc("不会改变文件、撤销 OAuth 或删除远端分支。断线写入或待审提交未确认时不能重置。")
+      .addButton(button => button.setButtonText("重置…").setWarning().onClick(() => {
+        const modal = new Modal(this.app);
+        modal.setTitle("重置本机同步基线？");
+        modal.contentEl.createEl("p", { text: "重置后需要重新比对两端文件，不会认定任一端应被覆盖。" });
+        new Setting(modal.contentEl).addButton(confirm => confirm.setButtonText("确认重置").setWarning().onClick(() => {
+          modal.close(); void this.plugin.resetBaseline();
+        })).addButton(cancel => cancel.setButtonText("取消").onClick(() => modal.close()));
+        modal.open();
+      }));
+  }
+
+  updateStatus(): void {
+    const target = this.status;
+    const seq = ++this.revision;
+    if (!target) return;
+    void this.plugin.hasCredentials().then(connected => {
+      if (seq === this.revision && target.isConnected) target.setText(connected ? "本机已保存 OAuth 会话。" : "本机未授权或连接不完整。");
+    });
+  }
+}
+
+class DeviceModal extends Modal {
+  private active = false;
+  private completed = false;
+  private polling = false;
+  private timer?: number;
+  private session?: DeviceSession;
+  private status?: HTMLElement;
+  private readonly resume = () => { if (document.visibilityState === "visible") this.schedule(); };
+
+  constructor(app: App, private readonly auth: DeviceAuth, private readonly connection: Connection,
+    private readonly closed: (success: boolean) => void) { super(app); }
+
+  override onOpen(): void {
+    this.active = true;
+    this.setTitle("在浏览器授权");
+    this.contentEl.addClass("ugs-device");
+    this.contentEl.createEl("p", { text: `只在 ${new URL(this.connection.baseUrl).host} 登录。请确认页面显示你打算授权的应用。` });
+    this.status = this.contentEl.createEl("p", { text: "正在向平台申请设备验证码…" });
+    this.status.setAttribute("aria-live", "polite");
+    document.addEventListener("visibilitychange", this.resume);
+    void this.start();
+  }
+
+  private async start(): Promise<void> {
+    try {
+      const grant = await this.auth.authorize();
+      if (!this.active) return;
+      this.session = grant;
+      this.contentEl.createEl("code", { text: grant.userCode, cls: "ugs-device-code" });
+      new Setting(this.contentEl).addButton(button => button.setButtonText("复制验证码").onClick(() => {
+        void navigator.clipboard?.writeText(grant.userCode).then(() => new Notice("已复制验证码。"), () => new Notice("无法复制，请手动输入页面显示的验证码。"));
+      }));
+      appendLink(this.contentEl, "打开系统浏览器验证", grant.verificationUrl).addClass("ugs-external-link");
+      this.contentEl.createEl("p", { text: "在网页上输入上方验证码并同意，然后回到此窗口。" });
+      this.schedule();
+    } catch (error) {
+      if (this.active) this.status?.setText(notice(error));
+    }
+  }
+
+  private schedule(): void {
+    if (this.timer !== undefined) window.clearTimeout(this.timer);
+    if (!this.active || !this.session || this.polling || document.visibilityState !== "visible") return;
+    const now = Date.now(), remaining = this.session.expiresAt - now;
+    if (remaining <= 0) {
+      this.auth.cancel();
+      this.session = undefined;
+      this.status?.setText("验证码已过期。关闭此窗口并重新发起授权。");
+      return;
+    }
+    this.status?.setText(`等待浏览器授权 · 剩余 ${Math.ceil(remaining / 1000)} 秒`);
+    const delay = this.session.nextPollAt - now;
+    if (delay <= 0) { void this.poll(this.session); return; }
+    this.timer = window.setTimeout(() => this.schedule(), Math.min(delay, remaining, EXPIRE_TICK_MS));
+  }
+
+  private async poll(session: DeviceSession): Promise<void> {
+    if (this.polling || !this.active) return;
+    this.polling = true;
+    try {
+      if (await this.auth.poll(session) === "authorized" && this.active) {
+        this.completed = true;
+        this.close();
+      }
+    } catch (error) {
+      if (this.active && !(error instanceof SyncError && ["network", "rate-limit"].includes(error.code))) {
+        this.status?.setText(notice(error));
+        this.session = undefined;
+      }
+    } finally { this.polling = false; this.schedule(); }
+  }
+
+  override onClose(): void {
+    this.active = false;
+    if (this.timer !== undefined) window.clearTimeout(this.timer);
+    document.removeEventListener("visibilitychange", this.resume);
+    if (!this.completed) this.auth.cancel();
+    this.closed(this.completed);
+    this.contentEl.empty();
+  }
+}
+
+class PreviewModal extends Modal {
+  constructor(app: App, private readonly plugin: UniversalGitlessSync, private readonly runtime: Runtime,
+    private readonly plan: SyncPlan, private readonly closed: () => void) { super(app); }
+
+  override onOpen(): void {
+    this.setTitle("同步预览");
+    const root = this.contentEl;
+    root.addClass("ugs-preview");
+    const { snapshot, pending, items, blocked } = this.plan;
+    const { connection } = this.runtime;
+    const pulls = items.filter(i => i.side === "pull");
+    const pushes = items.filter(i => i.side === "push");
+    const deleted = pushes.filter(i => i.local === null).length;
+    const isReview = connection.provider === "gitlab";
+    root.createEl("p", { cls: "ugs-status", text: `${snapshot.repository.path} · ${connection.branch} · ${snapshot.head.slice(0, 10)} · ${snapshot.repository.private ? "私有" : "公开 / 只读"}` });
+    root.createEl("p", { text: `待下载 ${pulls.length} 项，待${isReview ? "提交审阅" : "上传"} ${pushes.length} 项，需处理 ${blocked.length} 项。每次最多逐批处理 ${MAX_BATCH_FILES} 项。` });
+    if (this.plan.initial) root.createEl("p", { text: "首次绑定：同路径、不同内容的文件会保留两端，不推导删除。" });
+    if (pending) {
+      const warn = root.createDiv({ cls: "ugs-warning" });
+      warn.createEl("p", { text: pending.publication?.mode === "review"
+        ? "有一个 GitLab 待审分支。合并后重新预览；在目标分支内容对上之前不会继续新的上传。"
+        : "上次写入结果未知，现已暂停新的上传。可重新预览核对远端；不会盲目重发。" });
+      if (pending.publication?.mode === "review") {
+        const url = pending.publication.reviewUrl && safeReviewUrl(pending.publication.reviewUrl, connection);
+        if (url) appendLink(warn, "打开待审合并请求", url);
+        new Setting(warn).addButton(button => button.setButtonText("已人工处理，停止跟踪").onClick(() => {
+          this.close(); void this.plugin.forgetReview(this.runtime, pending);
+        }));
+      }
+    }
+    const list = root.createEl("ul", { cls: "ugs-file-list" });
+    let allow = false;
+    const renderBatch = () => {
+      list.empty();
+      const current = nextBatch(this.plan, connection.prefix, allow);
+      for (const item of [...current.pulls, ...current.pushes]) {
+        const row = list.createEl("li");
+        row.createSpan({ text: `${item.side === "pull" ? "下载" : item.local === null ? "删除远端" : "上传"} · ` });
+        row.createEl("code", { text: item.path });
+      }
+      if (!current.pulls.length && !current.pushes.length) list.createEl("li", { text: "本批没有要传输的文件；确认只会记录已核对的基线。" });
+    };
+    renderBatch();
+    if (blocked.length) {
+      const detail = root.createEl("details");
+      detail.createEl("summary", { text: `查看需处理文件（${blocked.length}）` });
+      const messages = detail.createEl("ul", { cls: "ugs-file-list" });
+      for (const item of blocked.slice(0, 120)) {
+        const row = messages.createEl("li", { cls: "ugs-warning" });
+        row.createEl("code", { text: item.path });
+        row.createSpan({ text: ` · ${item.reason}` });
+      }
+      if (blocked.length > 120) detail.createEl("p", { text: "此处仅显示前 120 个需处理文件。" });
+    }
+    if (isReview && pushes.length) root.createEl("p", { text: "上传只创建一个新的待审分支，不直接修改该目标分支。" });
+    if (deleted && nextBatch(this.plan, connection.prefix, false).deletionAllowed) {
+      new Setting(root).setName(`允许少量远端删除（${deleted} 项候选）`).setDesc("默认关；开启后，本批拟删除的路径会出现在上方清单。")
+        .addToggle(toggle => toggle.setValue(false).onChange(v => { allow = v; renderBatch(); }));
+    } else if (deleted) root.createEl("p", { cls: "ugs-warning", text: `远端删除已阻止：${deleted} 个候选达到批量或全库删除门槛。` });
+    new Setting(root).addButton(button => button.setButtonText(items.length ? "应用当前批次" : "确认已核对").setCta().onClick(() => {
+      this.close(); void this.plugin.apply(this.runtime, this.plan, allow);
+    })).addButton(button => button.setButtonText("取消").onClick(() => this.close()));
+  }
+
+  override onClose(): void { this.closed(); this.contentEl.empty(); }
+}

@@ -1,0 +1,19 @@
+.ugs-file-list {
+  max-height: min(43vh, 26rem);
+  overflow: auto;
+  padding-inline-start: 1.4em;
+  overflow-wrap: anywhere;
+}
+.ugs-file-list li { margin-block: .35em; }
+.ugs-status { color: var(--text-muted); overflow-wrap: anywhere; }
+.ugs-warning { color: var(--text-warning); }
+.ugs-external-link { display: inline-block; padding: .6em 0; }
+.ugs-device-code {
+  display: block;
+  font-size: var(--font-ui-large);
+  color: var(--text-normal);
+  border: 1px solid var(--background-modifier-border);
+  padding: .6em;
+  user-select: all;
+}
+.ugs-settings input[type="text"] { max-width: min(100%, 22rem); }

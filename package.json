@@ -1,0 +1,29 @@
+{
+  "name": "universal-gitless-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OAuth-only Obsidian vault sync for GitHub and GitLab without local Git",
+  "type": "module",
+  "repository": "https://github.com/bingxin666/universal-gitless-sync.git",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "node esbuild.config.mjs --watch",
+    "build": "npm run typecheck && node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm test && npm run build"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "obsidian": "1.11.4",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  },
+  "overrides": {
+    "obsidian": { "moment": "2.31.0" }
+  }
+}
