@@ -4,6 +4,8 @@ import type { Connection } from "../src/model";
 const obsidian = vi.hoisted(() => ({ requestUrl: vi.fn() }));
 vi.mock("obsidian", () => obsidian);
 import { ObsidianTransport } from "../src/transport";
+import { ApiClient } from "../src/providers/http";
+import { SyncError } from "../src/model";
 
 function setup(provider: "github" | "gitlab" = "gitlab") {
   const connection: Connection = { provider, baseUrl: provider === "github" ? "https://github.com" : "https://git.example.test/forge",
@@ -16,6 +18,29 @@ function setup(provider: "github" | "gitlab" = "gitlab") {
 }
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); obsidian.requestUrl.mockReset(); });
+
+describe("write send boundary", () => {
+  it("awaits the final guard after token acquisition and never sends on rejection", async () => {
+    const { transport, fetch } = setup("github");
+    let reached!: () => void;
+    const ready = new Promise<void>(resolve => { reached = resolve; });
+    let disallow!: (error: unknown) => void;
+    const guard = new Promise<void>((_resolve, reject) => { disallow = reject; });
+    const getAccessToken = vi.fn(async () => "example");
+    const api = new ApiClient({ origin: "https://api.github.com", transport, getAccessToken });
+    const write = api.send("/graphql", { method: "POST", body: "{}", beforeSend: () => {
+      reached();
+      return guard;
+    } }, "write");
+    const rejected = expect(write).rejects.toMatchObject({ code: "cancelled" });
+    await ready;
+    expect(getAccessToken).toHaveBeenCalledOnce();
+    expect(fetch).not.toHaveBeenCalled();
+    disallow(new SyncError("cancelled", "paused before send"));
+    await rejected;
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
 
 describe("Obsidian networking", () => {
   it("uses no-redirect CORS fetch without browser sessions for GitLab OAuth token bodies and repository credentials", async () => {

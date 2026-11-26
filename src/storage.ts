@@ -108,7 +108,10 @@ export class ObsidianState implements StateStore {
     const init = s.initialization === undefined ? undefined : object(s.initialization);
     if (init === null || (init && (!repositoryId(init.repositoryId) || s.head || s.repositoryId || pending || anchors.length))) throw invalid();
     const initialization = init ? { repositoryId: init.repositoryId as string } : undefined;
-    return { version: 1, head: s.head as string | undefined, repositoryId: s.repositoryId as string | undefined, anchors, pending, initialization };
+    const approval = s.foregroundApproval;
+    if (approval !== undefined && (typeof approval !== "string" || !/^[a-f0-9]{64}$/.test(approval) || !s.head || init)) throw invalid();
+    return { version: 1, head: s.head as string | undefined, repositoryId: s.repositoryId as string | undefined, anchors,
+      pending, initialization, foregroundApproval: approval as string | undefined };
   }
 
   async save(state: SyncState): Promise<void> {

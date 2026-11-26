@@ -1,13 +1,15 @@
-import { Modal, Notice, Platform, Plugin, PluginSettingTab, Setting } from "obsidian";
-import type { App } from "obsidian";
+import { Modal, Notice, Platform, Plugin, PluginSettingTab, Setting, TFolder, setTooltip } from "obsidian";
+import type { App, TAbstractFile } from "obsidian";
 import { DeviceAuth } from "./auth";
 import type { DeviceSession } from "./auth";
-import { nextBatch, SyncEngine } from "./engine";
-import type { ApplyResult, Pending, SyncPlan } from "./engine";
+import { isForegroundApproved, nextBatch, SyncEngine } from "./engine";
+import type { ApplyResult, ForegroundSyncResult, Pending, SyncPlan } from "./engine";
 import { MAX_BATCH_FILES, SyncError } from "./model";
 import type { Connection, EmptyRemote } from "./model";
 import { createSyncRepository } from "./repository";
-import { DEFAULT_DRAFT, readDraft, validateConnection } from "./safety";
+import { DEFAULT_DRAFT, inManagedScope, readDraft, validateConnection } from "./safety";
+import { DEFAULT_QUIET_MS, ForegroundScheduler } from "./scheduler";
+import type { ForegroundJob, ForegroundResult } from "./scheduler";
 import type { ConnectionDraft } from "./safety";
 import { bindingKeys, ObsidianCredentials, ObsidianState } from "./storage";
 import { ObsidianTransport } from "./transport";
@@ -15,6 +17,7 @@ import { ObsidianVault } from "./vault";
 
 const PLUGIN_NAME = "Universal Gitless Sync";
 const DRAFT_KEY = "universal-gitless-sync-connection-v1";
+const AUTO_KEY = "universal-gitless-sync-auto-v1";
 const EXPIRE_TICK_MS = 1_000;
 
 interface Runtime {
@@ -23,6 +26,15 @@ interface Runtime {
   secrets: ObsidianCredentials;
   state: ObsidianState;
   engine: SyncEngine;
+  vault: ObsidianVault;
+  approval: string;
+  approved: boolean;
+  authorized: boolean;
+  needsAuthorization: boolean;
+  scheduler: ForegroundScheduler;
+  retryUntil: number;
+  failures: number;
+  waitForReview: boolean;
   stop(): void;
 }
 
@@ -44,41 +56,137 @@ export default class UniversalGitlessSync extends Plugin {
   private modal?: Modal;
   private loaded = false;
   private wired = false;
+  private automatic = true;
+  private autoRunning = false;
+  private queuedSyncNow = false;
+  private availabilityRevision = 0;
+  private ribbon?: HTMLElement;
+  private statusBar?: HTMLElement;
+  private syncStatus = "";
+  private lastNotice = "";
   busy = false;
   settingsTab?: SyncSettings;
 
   override onload(): void {
     this.loaded = true;
     this.draft = readDraft(this.app.loadLocalStorage(DRAFT_KEY));
+    this.automatic = this.app.loadLocalStorage(AUTO_KEY) !== false;
     this.settingsTab = new SyncSettings(this.app, this);
     this.addSettingTab(this.settingsTab);
-    this.addRibbonIcon("refresh-cw", `${PLUGIN_NAME} — 预览同步`, () => { void this.openSync(); });
+    this.ribbon = this.addRibbonIcon("refresh-cw", this.syncLabel(), () => { void this.syncNow(); });
+    if (!Platform.isMobileApp) {
+      const status = this.statusBar = this.addStatusBarItem();
+      status.setAttribute("role", "button");
+      status.tabIndex = 0;
+      status.addClass("ugs-sync-status");
+      this.registerDomEvent(status, "click", () => { void this.openSync(); });
+      this.registerDomEvent(status, "keydown", event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void this.openSync(); }
+      });
+    }
+    this.renderStatus();
+    this.addCommand({ id: "sync-now", name: "Sync now", callback: () => { void this.syncNow(); } });
     this.addCommand({ id: "preview-sync", name: "Preview and sync", callback: () => { void this.openSync(); } });
     this.addCommand({ id: "connect-oauth", name: "Connect with OAuth", callback: () => { void this.connect(); } });
-    this.registerDomEvent(document, "visibilitychange", () => {
-      // Not a background sync scheduler. Completing an OAuth poll is handled by its modal.
-      if (document.visibilityState === "visible") this.settingsTab?.updateStatus();
+    const availability = () => this.updateScheduling();
+    this.registerDomEvent(document, "visibilitychange", availability);
+    this.registerDomEvent(window, "online", availability);
+    this.registerDomEvent(window, "offline", availability);
+    const vault = this.app.vault;
+    this.registerEvent(vault.on("create", file => this.vaultChanged(file)));
+    this.registerEvent(vault.on("modify", file => this.vaultChanged(file)));
+    this.registerEvent(vault.on("delete", file => this.vaultChanged(file)));
+    this.registerEvent(vault.on("rename", (file, from) => this.vaultChanged(file, from)));
+    this.registerEvent(this.app.workspace.on("editor-change", (_editor, view) => {
+      const path = view.file?.path;
+      if (path && inManagedScope(path, vault.configDir)) this.runtime?.scheduler.changed();
+    }));
+    this.app.workspace.onLayoutReady(() => {
+      if (!this.loaded) return;
+      this.wired = true;
+      void this.refreshAvailability();
     });
-    this.app.workspace.onLayoutReady(() => { if (this.loaded) this.wired = true; });
   }
 
   override onunload(): void {
     this.loaded = false;
     this.wired = false;
+    this.queuedSyncNow = false;
+    this.availabilityRevision++;
     this.modal?.close();
     this.runtime?.stop();
     this.runtime = undefined;
   }
 
   saveDraft(draft: ConnectionDraft): void {
-    if (this.busy || this.modal) throw new SyncError("local", "请先结束正在运行的连接或同步操作。");
+    if (this.busy || this.autoRunning || this.modal) throw new SyncError("local", "请先结束正在运行的连接或同步操作。");
     const next = validateConnection(draft);
     this.app.saveLocalStorage(DRAFT_KEY, next);
     this.draft = { ...next };
+    this.releaseRuntime();
+    this.setSyncStatus();
+    this.settingsTab?.updateStatus();
+    void this.refreshAvailability();
+  }
+
+  private releaseRuntime(): void {
+    this.availabilityRevision++;
     this.runtime?.stop();
     this.runtime = undefined;
     this.boot = undefined;
-    this.settingsTab?.updateStatus();
+    this.queuedSyncNow = false;
+    this.lastNotice = "";
+  }
+
+  private syncLabel(): string { return `同步至 ${this.draft.provider === "gitlab" ? "GitLab" : "GitHub"}`; }
+
+  get automaticEnabled(): boolean { return this.automatic; }
+  get currentStatus(): string {
+    const runtime = this.runtime;
+    if (!runtime) return this.syncStatus || "等待连接";
+    if (runtime.needsAuthorization || !runtime.authorized) return "等待 OAuth 授权";
+    if (!runtime.approved) return this.syncStatus || "等待首次同步确认";
+    if (this.suspended()) return "已暂停 · 等待联网并回到 Obsidian";
+    return this.syncStatus || (this.automatic ? "自动同步已就绪" : "仅手动同步");
+  }
+
+  setAutomatic(enabled: boolean): void {
+    this.app.saveLocalStorage(AUTO_KEY, enabled);
+    this.automatic = enabled;
+    this.updateScheduling();
+  }
+
+  private renderStatus(): void {
+    const title = this.syncLabel();
+    if (this.ribbon && this.ribbon.getAttribute("aria-label") !== title) {
+      this.ribbon.setAttribute("aria-label", title);
+      setTooltip(this.ribbon, title);
+    }
+    if (this.statusBar) {
+      this.statusBar.setText(`${title} · ${this.currentStatus}`);
+      this.statusBar.setAttribute("aria-label", `${title}：${this.currentStatus}。打开同步预览。`);
+    }
+    this.settingsTab?.updateSyncStatus();
+  }
+
+  private setSyncStatus(message = ""): void {
+    this.syncStatus = message;
+    this.renderStatus();
+  }
+
+  private noticeOnce(message: string): void {
+    if (message === this.lastNotice) return;
+    this.lastNotice = message;
+    new Notice(message, 7500);
+  }
+
+  private vaultChanged(file: TAbstractFile, from?: string): void {
+    const runtime = this.runtime;
+    if (!runtime || runtime.vault.isWriting(file.path)) return;
+    const config = this.app.vault.configDir;
+    if (file instanceof TFolder || inManagedScope(file.path, config) || (from && inManagedScope(from, config))) {
+      runtime.scheduler.changed();
+    }
   }
 
   async hasCredentials(): Promise<boolean> {
@@ -86,33 +194,69 @@ export default class UniversalGitlessSync extends Plugin {
     catch { return false; }
   }
 
-  async connect(): Promise<void> {
-    await this.run(async () => {
-      if (this.modal) throw new SyncError("local", "请先关闭当前对话框。");
-      const runtime = await this.getRuntime();
-      const modal = new DeviceModal(this.app, runtime.auth, runtime.connection, success => {
-        if (this.modal === modal) this.modal = undefined;
-        if (success) void this.validateAuthorized(runtime);
-        else this.settingsTab?.updateStatus();
-      });
-      this.modal = modal;
-      modal.open();
+  async connect(): Promise<void> { await this.run(async () => this.beginConnect(await this.getRuntime())); }
+
+  private async beginConnect(runtime: Runtime): Promise<void> {
+    await this.removeApproval(runtime);
+    const modal = new DeviceModal(this.app, runtime.auth, runtime.connection, success => {
+      this.closedModal(modal);
+      if (success) {
+        runtime.authorized = true;
+        runtime.needsAuthorization = false;
+        void this.validateAuthorized(runtime);
+      }
     });
+    this.modal = modal;
+    modal.open();
   }
 
   async openSync(): Promise<void> {
+    await this.run(async () => this.inspect(await this.getRuntime()));
+  }
+
+  async syncNow(): Promise<void> {
+    if (this.autoRunning) {
+      this.queuedSyncNow = true;
+      this.noticeOnce("已排队：当前批次完成后立即同步。");
+      return;
+    }
     await this.run(async () => {
-      if (this.modal) throw new SyncError("local", "请先关闭当前对话框。");
       const runtime = await this.getRuntime();
-      const connection = await runtime.engine.previewConnection(() => this.suspended());
-      if (this.suspended()) throw new SyncError("cancelled", "已暂停。请回到 Obsidian 重新预览。");
-      if (connection.kind === "empty") this.showInitialization(runtime, connection.target, connection.retry);
-      else this.showPreview(runtime, connection.plan);
-    });
+      if (this.suspended()) throw new SyncError("cancelled", "请联网并回到 Obsidian 后再同步。");
+      if (runtime.retryUntil > Date.now()) {
+        throw new SyncError("rate-limit", `同步暂缓，请约 ${Math.ceil((runtime.retryUntil - Date.now()) / 1000)} 秒后再试。`);
+      }
+      if (runtime.needsAuthorization || !await runtime.secrets.load()) return this.beginConnect(runtime);
+      if (!isForegroundApproved(await runtime.state.load(), runtime.approval)) return this.inspect(runtime);
+      this.setSyncStatus("正在同步…");
+      try {
+        const outcome = await runtime.engine.syncForeground({ approval: runtime.approval, mayUpload: () => true,
+          suspended: () => this.suspended() });
+        this.reportForeground(runtime, outcome, true);
+      } catch (error) {
+        this.reportFailure(runtime, error, false);
+        throw error;
+      }
+    }, false);
+  }
+
+  private async inspect(runtime: Runtime): Promise<void> {
+    if (this.suspended()) throw new SyncError("cancelled", "请联网并回到 Obsidian 后再预览。");
+    const connection = await runtime.engine.previewConnection(() => this.suspended());
+    if (this.suspended()) throw new SyncError("cancelled", "已暂停。请回到 Obsidian 重新预览。");
+    if (connection.kind === "empty") this.showInitialization(runtime, connection.target, connection.retry);
+    else this.showPreview(runtime, connection.plan);
+  }
+
+  private closedModal(modal: Modal): void {
+    if (this.modal !== modal) return;
+    this.modal = undefined;
+    // A modal action may synchronously begin a manual job after close().
+    queueMicrotask(() => this.updateScheduling());
   }
 
   private showPreview(runtime: Runtime, plan: SyncPlan): void {
-    const modal = new PreviewModal(this.app, this, runtime, plan, () => { if (this.modal === modal) this.modal = undefined; });
+    const modal = new PreviewModal(this.app, this, runtime, plan, () => this.closedModal(modal));
     this.modal = modal;
     modal.open();
   }
@@ -133,7 +277,7 @@ export default class UniversalGitlessSync extends Plugin {
         if (!this.suspended()) this.showPreview(runtime, plan);
       });
     })).addButton(button => button.setButtonText("取消").onClick(() => modal.close()));
-    modal.onClose = () => { if (this.modal === modal) this.modal = undefined; };
+    modal.onClose = () => this.closedModal(modal);
     this.modal = modal;
     modal.open();
   }
@@ -141,8 +285,14 @@ export default class UniversalGitlessSync extends Plugin {
   async apply(runtime: Runtime, plan: SyncPlan, deletes: boolean): Promise<void> {
     await this.run(async () => {
       if (runtime !== this.runtime) throw new SyncError("conflict", "连接已变化，请重新预览。");
-      const result = await runtime.engine.apply(plan, { allowDeletes: deletes, suspended: () => this.suspended() });
-      this.showResult(result, runtime.connection);
+      try {
+        const result = await runtime.engine.apply(plan, { allowDeletes: deletes, confirmForeground: runtime.approval,
+          suspended: () => this.suspended() });
+        this.showResult(result, runtime.connection);
+      } catch (error) {
+        this.reportFailure(runtime, error, false);
+        throw error;
+      }
     });
   }
 
@@ -157,7 +307,11 @@ export default class UniversalGitlessSync extends Plugin {
   async disconnect(): Promise<void> {
     await this.run(async () => {
       const runtime = await this.getRuntime(false);
-      await runtime.auth.disconnect();
+      runtime.needsAuthorization = true;
+      try { await this.removeApproval(runtime); }
+      finally { await runtime.auth.disconnect(); }
+      this.releaseRuntime();
+      this.setSyncStatus();
       new Notice("本机已断开；若要撤销平台授权，请在 Git 平台的应用设置中操作。", 6500);
     });
   }
@@ -170,19 +324,16 @@ export default class UniversalGitlessSync extends Plugin {
       try { state = await runtime.state.load(); } catch { /* explicit recovery of unreadable local state */ }
       if (state?.pending || state?.initialization) throw new SyncError("conflict", "有未确认或待审写入，不能重置基线。先重新预览核对远端。");
       runtime.state.reset();
-      runtime.stop();
-      this.runtime = undefined;
+      this.releaseRuntime();
+      this.setSyncStatus();
       new Notice("本机同步基线已重置。下次将按首次连接预览，不会推导删除。");
     });
   }
 
   private async validateAuthorized(runtime: Runtime): Promise<void> {
     await this.run(async () => {
-      if (runtime !== this.runtime) return;
-      const result = await runtime.engine.previewConnection(() => this.suspended());
-      if (this.suspended()) return;
-      if (result.kind === "empty") this.showInitialization(runtime, result.target, result.retry);
-      else new Notice(`OAuth 已连接：${result.plan.snapshot.repository.path} · 已读取目标分支。使用“Preview and sync”继续。`, 7000);
+      if (runtime !== this.runtime || this.suspended()) return;
+      await this.inspect(runtime);
     });
   }
 
@@ -205,9 +356,14 @@ export default class UniversalGitlessSync extends Plugin {
           if (stopped) throw new SyncError("config", "连接已变化，未发起新请求。");
           return auth.getAccessToken();
         });
-        const engine = new SyncEngine(connection, repo, new ObsidianVault(this.app), state);
-        return (this.runtime = { connection, auth, secrets, state, engine,
-          stop: () => { stopped = true; auth.cancel(); engine.stop(); } });
+        const vault = new ObsidianVault(this.app);
+        const engine = new SyncEngine(connection, repo, vault, state);
+        const scheduler = new ForegroundScheduler(job => this.runScheduled(runtime, job));
+        const runtime: Runtime = { connection, auth, secrets, state, engine, vault, scheduler,
+          approval: keys.auth, approved: false, authorized: false, needsAuthorization: false,
+          retryUntil: 0, failures: 0, waitForReview: false,
+          stop: () => { stopped = true; scheduler.stop(); auth.cancel(); engine.stop(); } };
+        return (this.runtime = runtime);
       })();
       this.boot = task;
       void task.then(() => { if (this.boot === task) this.boot = undefined; }, () => { if (this.boot === task) this.boot = undefined; });
@@ -215,26 +371,141 @@ export default class UniversalGitlessSync extends Plugin {
     return this.boot;
   }
 
-  private suspended(): boolean { return !this.loaded || (Platform.isMobileApp && document.visibilityState !== "visible"); }
-
-  private async run(fn: () => Promise<void>): Promise<void> {
-    if (this.busy) { new Notice("已有同步或授权操作正在运行。"); return; }
-    this.busy = true;
-    try { await fn(); }
-    catch (error) { new Notice(notice(error), 7500); }
-    finally { this.busy = false; this.settingsTab?.updateStatus(); }
+  private suspended(): boolean {
+    return !this.loaded || document.visibilityState !== "visible" || navigator.onLine === false;
   }
 
-  private showResult(result: ApplyResult, connection: Connection): void {
+  private async removeApproval(runtime: Runtime): Promise<void> {
+    const state = await runtime.state.load();
+    runtime.approved = false;
+    if (state.foregroundApproval !== undefined) {
+      delete state.foregroundApproval;
+      await runtime.state.save(state); // Keep the baseline and journal across authorization changes.
+    }
+  }
+
+  private async refreshAvailability(catchUp = true): Promise<void> {
+    if (!this.loaded || !this.wired) return;
+    const revision = ++this.availabilityRevision;
+    let runtime: Runtime | undefined;
+    try {
+      runtime = await this.getRuntime();
+      const [credentials, state] = await Promise.all([runtime.secrets.load(), runtime.state.load()]);
+      if (revision !== this.availabilityRevision || runtime !== this.runtime || !this.loaded) return;
+      runtime.authorized = Boolean(credentials);
+      runtime.approved = isForegroundApproved(state, runtime.approval);
+      runtime.waitForReview = Boolean(state.pending);
+    } catch (error) {
+      if (revision !== this.availabilityRevision || !this.loaded) return;
+      if (runtime) { runtime.approved = false; this.setSyncStatus(notice(error)); }
+    }
+    this.updateScheduling(catchUp);
+  }
+
+  private canSchedule(runtime: Runtime): boolean {
+    return runtime === this.runtime && this.wired && this.automatic && runtime.approved && runtime.authorized &&
+      !runtime.needsAuthorization && !this.busy && !this.modal && !this.suspended();
+  }
+
+  private updateScheduling(catchUp = true): void {
+    if (!this.loaded) return;
+    const runtime = this.runtime;
+    if (runtime) runtime.scheduler.setActive(this.canSchedule(runtime), catchUp);
+    this.renderStatus();
+  }
+
+  private async runScheduled(runtime: Runtime, job: ForegroundJob): Promise<ForegroundResult | void> {
+    if (!this.canSchedule(runtime) || this.autoRunning) return;
+    const backoff = runtime.retryUntil - Date.now();
+    if (backoff > 0) return { retryAfterMs: backoff, retryUpload: job.upload };
+    this.autoRunning = true;
+    try {
+      const outcome = await runtime.engine.syncForeground({ approval: runtime.approval,
+        mayUpload: () => job.upload && job.stillQuiet() && this.canSchedule(runtime),
+        suspended: () => !this.canSchedule(runtime) });
+      if (runtime !== this.runtime || !this.loaded) return;
+      this.reportForeground(runtime, outcome, false, job.upload);
+      const { morePulls, morePushes } = outcome.result;
+      return { morePulls, morePushes };
+    } catch (error) {
+      if (runtime !== this.runtime || !this.loaded) return;
+      return this.reportFailure(runtime, error, true, job.upload);
+    } finally {
+      this.autoRunning = false;
+      if (this.queuedSyncNow && this.loaded) {
+        this.queuedSyncNow = false;
+        void this.syncNow();
+      }
+    }
+  }
+
+  private reportFailure(runtime: Runtime, error: unknown, automatic: boolean, wasUpload = false): ForegroundResult | void {
+    const code = error instanceof SyncError ? error.code : undefined;
+    if (!this.loaded || code === "cancelled") return;
+    this.setSyncStatus(notice(error));
+    if (automatic) this.noticeOnce(notice(error));
+    if (code === "auth") runtime.needsAuthorization = true;
+    if (code === "config" && automatic) runtime.approved = false;
+    if (code === "unknown-write") runtime.waitForReview = true;
+    if (code === "auth" || code === "config") this.updateScheduling();
+    if (code !== "rate-limit" && code !== "network" && code !== "conflict") return;
+    const hint = error instanceof SyncError ? error.retryAfterMs : undefined;
+    const delay = Math.min(86_400_000, Math.max(
+      code === "conflict" ? 5_000 : Math.min(120_000, 30_000 * 2 ** Math.min(3, runtime.failures)),
+      hint !== undefined && Number.isFinite(hint) ? hint : 0,
+    ));
+    runtime.retryUntil = Math.max(runtime.retryUntil, Date.now() + delay);
+    if (wasUpload) runtime.failures++;
+    return { retryAfterMs: delay, retryUpload: wasUpload && runtime.failures <= 3 };
+  }
+
+  private reportForeground(runtime: Runtime, { plan, result }: ForegroundSyncResult, manual: boolean, attemptedUpload = true): void {
+    runtime.retryUntil = 0;
+    if (attemptedUpload) runtime.failures = 0;
+    const review = result.publication?.mode === "review" || plan.pending?.publication?.mode === "review";
+    const waiting = review || Boolean(plan.pending);
+    if (runtime.waitForReview && !waiting && !result.uploaded) runtime.scheduler.changed();
+    runtime.waitForReview = waiting;
+    const deletions = plan.items.filter(item => item.side === "push" && item.local === null).length;
+    const deferred = plan.items.filter(item => item.side === "pull" && item.deferred).length;
+    const attention = plan.blocked.length + deletions;
+    if (review) this.setSyncStatus("GitLab 待合并 · 可继续下载");
+    else if (waiting) this.setSyncStatus("写入结果待核对 · 上传暂停");
+    else if (attention) this.setSyncStatus(`${attention} 项需处理 · 打开同步预览`);
+    else if (deferred) this.setSyncStatus(`${deferred} 项下载等待关闭笔记`);
+    else this.setSyncStatus();
+    if (manual) this.showResult(result, runtime.connection, plan);
+    else if (result.publication?.mode === "review") {
+      new Notice("GitLab 待审分支已创建。打开同步预览，在 GitLab 审阅并合并。", 7500);
+    } else if (attention && !review && !waiting) this.noticeOnce("有同步冲突或跳过项。可在设置中打开同步预览查看；没有自动覆盖冲突或删除文件。");
+    else if (!waiting) this.lastNotice = "";
+  }
+
+  private async run(fn: () => Promise<void>, catchUp = true): Promise<void> {
+    if (this.busy || this.autoRunning || this.modal) { new Notice("已有同步、授权或确认操作。请稍后再试。"); return; }
+    this.busy = true;
+    this.updateScheduling();
+    try { await fn(); }
+    catch (error) { if (this.loaded) new Notice(notice(error), 7500); }
+    finally {
+      this.busy = false;
+      this.settingsTab?.updateStatus();
+      await this.refreshAvailability(catchUp);
+    }
+  }
+
+  private showResult(result: ApplyResult, connection: Connection, plan?: SyncPlan): void {
+    const review = result.publication?.mode === "review" ? result.publication : plan?.pending?.publication;
     const sent = result.publication?.mode === "review" ? `待审分支已提交 ${result.uploaded} 项（尚未进入目标分支）` : `上传 ${result.uploaded} 项`;
-    new Notice(`已下载 ${result.pulled} 项，${sent}；跳过 ${result.skipped} 项，另有 ${result.more} 项待下次预览。`, 7500);
-    if (result.publication?.mode === "review" && result.publication.reviewUrl && !this.suspended()) {
+    const followup = review ? "；GitLab 待合并" : plan?.pending ? "；写入结果待核对" : plan?.blocked.length ? "；有需处理项，请打开同步预览" : "";
+    new Notice(`已下载 ${result.pulled} 项，${sent}；跳过 ${result.skipped} 项，另有 ${result.more} 项待下次同步${followup}。`, 7500);
+    if (review?.mode === "review" && review.reviewUrl && !this.suspended()) {
       const modal = new Modal(this.app);
-      modal.setTitle("GitLab 待审分支已创建");
-      modal.contentEl.createEl("p", { text: "请去 GitLab 审阅并合并；合并后重新预览。" });
-      const url = safeReviewUrl(result.publication.reviewUrl, connection);
+      modal.setTitle("GitLab 待合并");
+      modal.contentEl.createEl("p", { text: "请在 GitLab 审阅并合并。开启自动同步时，插件会在下一次远端检查中确认是否已合并。" });
+      const url = safeReviewUrl(review.reviewUrl, connection);
       if (url) appendLink(modal.contentEl, "在 GitLab 打开合并请求", url);
-      modal.onClose = () => { if (this.modal === modal) this.modal = undefined; };
+      modal.onClose = () => this.closedModal(modal);
       this.modal = modal;
       modal.open();
     }
@@ -252,6 +523,7 @@ function safeReviewUrl(value: string, connection: Connection): string | undefine
 
 class SyncSettings extends PluginSettingTab {
   private status?: HTMLElement;
+  private syncState?: HTMLElement;
   private revision = 0;
   constructor(app: App, private readonly plugin: UniversalGitlessSync) { super(app, plugin); }
 
@@ -289,7 +561,16 @@ class SyncSettings extends PluginSettingTab {
     }));
     this.status = root.createEl("p", { cls: "ugs-status", text: "正在检查本机授权…" });
     this.updateStatus();
-    new Setting(root).addButton(button => button.setButtonText("预览同步").onClick(() => { void this.plugin.openSync(); }))
+    new Setting(root).setName("前台自动同步")
+      .setDesc(`首次预览确认后，停更 ${DEFAULT_QUIET_MS / 1000} 秒合批上传；不自动删除，也不自动合并 GitLab。`)
+      .addToggle(toggle => toggle.setValue(this.plugin.automaticEnabled).onChange(value => {
+        try { this.plugin.setAutomatic(value); }
+        catch (error) { toggle.setValue(this.plugin.automaticEnabled); new Notice(notice(error)); }
+      }));
+    this.syncState = root.createEl("p", { cls: "ugs-status" });
+    this.updateSyncStatus();
+    new Setting(root).addButton(button => button.setButtonText("立即同步").onClick(() => { void this.plugin.syncNow(); }))
+      .addButton(button => button.setButtonText("预览同步").onClick(() => { void this.plugin.openSync(); }))
       .addButton(button => button.setButtonText("断开本机授权").onClick(() => { void this.plugin.disconnect(); }));
     new Setting(root).setName("重置本机同步基线").setDesc("不会改变文件、撤销 OAuth 或删除远端分支。断线写入或待审提交未确认时不能重置。")
       .addButton(button => button.setButtonText("重置…").setWarning().onClick(() => {
@@ -302,6 +583,8 @@ class SyncSettings extends PluginSettingTab {
         modal.open();
       }));
   }
+
+  updateSyncStatus(): void { this.syncState?.setText(this.plugin.currentStatus); }
 
   updateStatus(): void {
     const target = this.status;
@@ -410,8 +693,12 @@ class PreviewModal extends Modal {
     const deleted = pushes.filter(i => i.local === null).length;
     const isReview = connection.provider === "gitlab";
     root.createEl("p", { cls: "ugs-status", text: `${snapshot.repository.path} · ${connection.branch} · ${snapshot.head.slice(0, 10)} · ${snapshot.repository.private ? "私有" : "公开 / 只读"}` });
+    root.createEl("p", { text: `同步范围：Vault → ${connection.prefix || "仓库根目录"}（仅支持的文件类型）` });
     root.createEl("p", { text: `待下载 ${pulls.length} 项，待${isReview ? "提交审阅" : "上传"} ${pushes.length} 项，需处理 ${blocked.length} 项。每次最多逐批处理 ${MAX_BATCH_FILES} 项。` });
     if (this.plan.initial) root.createEl("p", { text: "首次绑定：同路径、不同内容的文件会保留两端，不推导删除。" });
+    if (!this.runtime.approved) root.createEl("p", { text: this.plugin.automaticEnabled
+      ? "确认后，本机可在 Obsidian 前台自动同步上述仓库、分支和同步范围。可在插件设置中关闭。"
+      : "确认后，左侧同步按钮可直接同步此范围；前台自动同步仍关闭。" });
     const deferred = pulls.filter(item => item.deferred);
     if (deferred.length) {
       const detail = root.createEl("details");

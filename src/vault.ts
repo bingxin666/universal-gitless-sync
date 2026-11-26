@@ -54,7 +54,17 @@ function asExactUtf8(bytes: Uint8Array): string | null {
 }
 
 export class ObsidianVault implements LocalVault {
+  private readonly writing = new Set<string>();
   constructor(private readonly app: App) {}
+
+  /** Only suppress a vault event from a path whose guarded download is actually writing. */
+  isWriting(path: string): boolean { return this.writing.has(path); }
+
+  private async incoming<T>(path: string, write: () => Promise<T>): Promise<T> {
+    this.writing.add(path);
+    try { return await write(); }
+    finally { this.writing.delete(path); }
+  }
   get configDir(): string { return this.app.vault.configDir; }
   list(): readonly LocalEntry[] {
     return this.app.vault.getFiles().map(file => ({ path: file.path, size: file.stat.size }));
@@ -74,11 +84,11 @@ export class ObsidianVault implements LocalVault {
     return new Uint8Array(await vault.readBinary(file));
   }
 
-  async write(path: string, expected: Uint8Array | null, bytes: Uint8Array): Promise<boolean> {
+  async write(path: string, expected: Uint8Array | null, bytes: Uint8Array, canWrite = () => true): Promise<boolean> {
     this.validate(path);
     const vault = this.app.vault;
     await assertDesktopPath(vault.adapter, path);
-    if (this.isPullDeferred(path)) return false;
+    if (!canWrite() || this.isPullDeferred(path)) return false;
     if (expected === null) {
       const segments = path.split("/");
       let dir = "";
@@ -87,12 +97,13 @@ export class ObsidianVault implements LocalVault {
         const parent = vault.getAbstractFileByPath(dir);
         if (parent instanceof TFolder) continue;
         if (parent || await vault.adapter.exists(dir)) return false;
-        try { await vault.createFolder(dir); }
+        if (!canWrite()) return false;
+        try { await this.incoming(dir, () => vault.createFolder(dir)); }
         catch { return false; }
       }
       await assertDesktopPath(vault.adapter, path);
-      if (vault.getAbstractFileByPath(path) || await vault.adapter.exists(path) || this.isPullDeferred(path)) return false;
-      try { await vault.createBinary(path, new Uint8Array(bytes).buffer); }
+      if (vault.getAbstractFileByPath(path) || await vault.adapter.exists(path) || !canWrite() || this.isPullDeferred(path)) return false;
+      try { await this.incoming(path, () => vault.createBinary(path, new Uint8Array(bytes).buffer)); }
       catch { return false; }
       return true;
     }
@@ -103,10 +114,10 @@ export class ObsidianVault implements LocalVault {
     // Vault.process rechecks actual text inside Obsidian's serialized read/modify/write.
     const changed = new Error();
     try {
-      await vault.process(file, text => {
-        if (text !== before || file.path !== path || this.isPullDeferred(path)) throw changed;
+      await this.incoming(path, () => vault.process(file, text => {
+        if (!canWrite() || text !== before || file.path !== path || this.isPullDeferred(path)) throw changed;
         return after;
-      });
+      }));
     } catch (error) {
       if (error === changed) return false;
       throw error;

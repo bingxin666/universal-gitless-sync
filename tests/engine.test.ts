@@ -91,6 +91,7 @@ class FakeRemote implements RemoteRepository {
   /** Holds every snapshot call until opened; used for the concurrency guard. */
   gate?: Promise<void>;
   onRead?: (entry: RemoteEntry) => void;
+  onPublishPreflight?: () => void;
   onPublish?: () => void;
   isAncestor?: (ancestor: string, head: string, repositoryId: string) => Promise<boolean>;
 
@@ -122,8 +123,9 @@ class FakeRemote implements RemoteRepository {
     return bytes;
   }
 
-  async publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void): Promise<Publication> {
-    beforeSend?.();
+  async publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void | Promise<void>): Promise<Publication> {
+    this.onPublishPreflight?.();
+    if (beforeSend) await beforeSend();
     this.publishes.push({ id, parent: snapshot.head, changes });
     this.onPublish?.();
     const error = this.publishError;
@@ -357,6 +359,128 @@ async function pushSetup(overrides: Partial<Connection> = {}, mode: "direct" | "
 }
 
 beforeEach(() => { commitSeq = 0; });
+
+describe("foreground synchronization", () => {
+  const approval = "a".repeat(64);
+  const job = { approval, mayUpload: () => true };
+
+  it("requires explicit approval before reading a remote, even for an existing baseline", async () => {
+    const h = await pushSetup();
+    await expectSyncError(h.engine.syncForeground(job), "config");
+    expect(h.remote.snapshotCalls).toEqual([]);
+    h.vault.edit("Notes/Log.md", "v1");
+    const plan = await h.engine.preview();
+    expect(h.store.state.foregroundApproval).toBeUndefined();
+    await h.engine.apply(plan, { confirmForeground: approval });
+    expect(h.store.state.foregroundApproval).toBe(approval);
+    await expectSyncError(h.engine.syncForeground({ ...job, approval: "b".repeat(64) }), "config");
+    expect((await h.restart().syncForeground(job)).result.uploaded).toBe(0);
+    expect(h.remote.publishes).toEqual([]);
+  });
+
+  it("pulls independently and uploads multiple saved changes in one commit when allowed", async () => {
+    const h = await pushSetup();
+    h.store.state.foregroundApproval = approval;
+    h.vault.edit("Second.md", "another saved note");
+    await h.remote.commit(HEAD1, { "vault/Notes/Log.md": h.base, "vault/Remote.md": "download" });
+    h.remote.ancestors.add(`${HEAD0}->${HEAD1}`);
+    h.remote.head = HEAD1;
+    const pull = await h.engine.syncForeground({ ...job, mayUpload: () => false });
+    expect(pull.result).toMatchObject({ pulled: 1, uploaded: 0, morePushes: false });
+    expect(h.vault.text("Remote.md")).toBe("download");
+    expect(h.remote.publishes).toEqual([]);
+    const push = await h.engine.syncForeground(job);
+    expect(push.result).toMatchObject({ uploaded: 2, morePushes: false });
+    expect(only(h.remote.publishes).changes.map(change => change.path)).toEqual(["vault/Notes/Log.md", "vault/Second.md"]);
+    expect((await h.engine.syncForeground(job)).result.uploaded).toBe(0);
+    expect(h.remote.publishes).toHaveLength(1);
+  });
+
+  it("does not delete either side or continue polling blocked transfers in a tight loop", async () => {
+    const h = await pushSetup();
+    h.store.state.foregroundApproval = approval;
+    h.vault.files.delete("Notes/Log.md");
+    h.vault.edit("RemoteDeleted.md", "keep me");
+    h.store.state.anchors.push(["RemoteDeleted.md", await contentOid("keep me")]);
+    const { plan, result } = await h.engine.syncForeground(job);
+    expect(plan.items).toMatchObject([{ path: "Notes/Log.md", side: "push", local: null }]);
+    expect(plan.blocked.map(file => file.path)).toContain("RemoteDeleted.md");
+    expect(result).toMatchObject({ uploaded: 0, morePushes: false, morePulls: false });
+    expect(h.vault.text("RemoteDeleted.md")).toBe("keep me");
+    expect(h.remote.publishes).toEqual([]);
+  });
+
+  it("abandons a preflight upload if an edit restarts the quiet period, without a pending record", async () => {
+    const h = await pushSetup();
+    h.store.state.foregroundApproval = approval;
+    let quiet = true;
+    h.remote.onPublishPreflight = () => { quiet = false; h.vault.edit("Notes/Log.md", "new save during preflight"); };
+    const { result } = await h.engine.syncForeground({ approval, mayUpload: () => quiet });
+    expect(result.uploaded).toBe(0);
+    expect(h.remote.publishes).toEqual([]);
+    expect(h.store.state.pending).toBeUndefined();
+    expect(h.store.state.foregroundApproval).toBe(approval);
+    h.remote.onPublishPreflight = undefined;
+    expect((await h.engine.syncForeground(job)).result.uploaded).toBe(1);
+    expect(only(h.remote.publishes).changes[0]?.bytes).toEqual(utf8("new save during preflight"));
+  });
+
+  it("checks the bytes immediately before send even when an edit event was missed", async () => {
+    const h = await pushSetup();
+    h.store.state.foregroundApproval = approval;
+    h.remote.onPublishPreflight = () => h.vault.edit("Notes/Log.md", "external edit");
+    await expectSyncError(h.engine.syncForeground(job), "conflict");
+    expect(h.store.state.pending).toBeUndefined();
+    expect(h.remote.publishes).toEqual([]);
+  });
+
+  it("stages only one GitLab batch until its merge is observed, while still downloading", async () => {
+    const h = await pushSetup({ provider: "gitlab", baseUrl: "https://gitlab.com" }, "review");
+    h.store.state.foregroundApproval = approval;
+    const first = await h.engine.syncForeground(job);
+    const staged = first.result.publication?.oid;
+    if (!staged) throw new Error("expected review branch");
+    expect(first.result.morePushes).toBe(false);
+    h.vault.edit("Later.md", "later save");
+    await h.remote.commit(HEAD1, { "vault/Notes/Log.md": h.base, "vault/Remote.md": "received while reviewing" });
+    h.remote.head = HEAD1;
+    h.remote.ancestors.add(`${HEAD0}->${HEAD1}`);
+    const waiting = await h.engine.syncForeground(job);
+    expect(waiting.plan.pending?.publication?.mode).toBe("review");
+    expect(waiting.result).toMatchObject({ pulled: 1, uploaded: 0, morePushes: false });
+    expect(h.remote.publishes).toHaveLength(1);
+    await h.remote.commit(MERGED, { "vault/Notes/Log.md": "v2 local", "vault/Remote.md": "received while reviewing" });
+    h.remote.head = MERGED;
+    h.remote.ancestors.add(`${HEAD1}->${MERGED}`);
+    expect((await h.engine.syncForeground({ ...job, mayUpload: () => false })).plan.pending).toBeUndefined();
+    expect((await h.engine.syncForeground(job)).result.uploaded).toBe(1);
+    expect(h.remote.publishes).toHaveLength(2);
+  });
+
+  it("does not resend an unresolved write in an automatic run or on restart", async () => {
+    const h = await pushSetup();
+    h.store.state.foregroundApproval = approval;
+    h.remote.publishError = new SyncError("unknown-write", "lost response");
+    await expectSyncError(h.engine.syncForeground(job), "unknown-write");
+    const id = pendingOf(h.store.state).id;
+    const next = await h.restart().syncForeground(job);
+    expect(next.plan.pending?.id).toBe(id);
+    expect(next.result).toMatchObject({ uploaded: 0, morePushes: false });
+    expect(h.remote.publishes).toHaveLength(1);
+  });
+
+  it("leaves an unreadable local file alone and syncs another safe file", async () => {
+    const h = await pushSetup();
+    h.store.state.foregroundApproval = approval;
+    h.vault.edit("Protected.md", "unreadable here");
+    const read = h.vault.read.bind(h.vault);
+    h.vault.read = path => path === "Protected.md" ? Promise.reject(new SyncError("local", "unsafe path")) : read(path);
+    const { plan, result } = await h.engine.syncForeground(job);
+    expect(result.uploaded).toBe(1);
+    expect(plan.blocked.map(file => file.path)).toEqual(["Protected.md"]);
+    expect(only(h.remote.publishes).changes).toHaveLength(1);
+  });
+});
 
 describe("initial onboarding", () => {
   it("pulls new remote notes and pushes new local notes in one bounded apply", async () => {

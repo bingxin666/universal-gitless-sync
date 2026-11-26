@@ -22,7 +22,7 @@ export interface ApiInit {
   readonly limit?: number;
   readonly extraHeaders?: Readonly<Record<string, string>>;
   /** Runs after token acquisition, just before transport. A thrown guard means no send. */
-  readonly beforeSend?: () => void;
+  readonly beforeSend?: () => void | Promise<void>;
 }
 
 const DEFAULT_LIMIT = MAX_RESPONSE_BYTES;
@@ -111,7 +111,7 @@ export class ApiClient {
     };
     if (init.contentType !== undefined) headers["content-type"] = init.contentType;
     const method = init.method ?? "GET";
-    init.beforeSend?.();
+    if (init.beforeSend) await init.beforeSend();
 
     let response: HttpResponse;
     try {

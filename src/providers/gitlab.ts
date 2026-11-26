@@ -213,7 +213,7 @@ class GitlabRepository implements RemoteRepository {
     snapshot: RemoteSnapshot,
     changes: readonly RemoteChange[],
     id: string,
-    beforeSend?: () => void,
+    beforeSend?: () => void | Promise<void>,
   ): Promise<Publication> {
     const transaction = assertTransactionId(id);
     if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能发布。");

@@ -70,7 +70,7 @@ export interface RemoteRepository {
   read(entry: RemoteEntry): Promise<Uint8Array>;
   /** Call beforeSend after preflight and immediately before the mutation leaves the transport.
    * Both mutation methods report an ambiguous send or response as unknown-write. */
-  publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void): Promise<Publication>;
+  publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void | Promise<void>): Promise<Publication>;
   /** Return positive evidence only; null does not imply a previous write failed. */
   findPublication(id: string, parent: string, repositoryId: string): Promise<Publication | null>;
   /** True only for verified reachability of ancestor from the pinned head. */

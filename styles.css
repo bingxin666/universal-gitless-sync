@@ -17,3 +17,5 @@
   user-select: all;
 }
 .ugs-settings input[type="text"] { max-width: min(100%, 22rem); }
+.ugs-sync-status { cursor: pointer; }
+.ugs-sync-status:focus-visible { outline: 1px solid var(--interactive-accent); }

@@ -11,7 +11,7 @@ export interface LocalVault {
   /** Avoid fetching a download we cannot safely apply to an open editor yet. */
   isPullDeferred?(path: string): boolean;
   /** Returns false instead of overwriting a different or concurrently edited file. */
-  write(path: string, expected: Uint8Array | null, bytes: Uint8Array): Promise<boolean>;
+  write(path: string, expected: Uint8Array | null, bytes: Uint8Array, canWrite?: () => boolean): Promise<boolean>;
 }
 
 export type PendingEffect = { readonly path: string; readonly after: string | null };
@@ -30,12 +30,18 @@ export interface SyncState {
   pending?: Pending;
   /** Only a fixed, create-only seed is permitted while a bootstrap attempt is unresolved. */
   initialization?: { readonly repositoryId: string };
+  /** Explicit first-sync approval for this exact repository, scope, and OAuth client/mode. */
+  foregroundApproval?: string;
 }
 export interface StateStore {
   load(): Promise<SyncState>;
   save(state: SyncState): Promise<void>;
 }
 export const emptyState = (): SyncState => ({ version: 1, anchors: [] });
+
+export function isForegroundApproved(state: SyncState, approval: string): boolean {
+  return Boolean(state.head && state.repositoryId && !state.initialization && state.foregroundApproval === approval);
+}
 
 export interface PlannedChange {
   readonly path: string;
@@ -62,7 +68,26 @@ export interface ApplyResult {
   readonly uploaded: number;
   readonly skipped: number;
   readonly more: number;
+  readonly morePulls: boolean;
+  readonly morePushes: boolean;
   readonly publication?: Publication;
+}
+
+interface ForegroundOptions {
+  readonly approval: string;
+  readonly mayUpload: () => boolean;
+  readonly suspended?: () => boolean;
+}
+
+export interface ForegroundSyncResult {
+  readonly plan: SyncPlan;
+  readonly result: ApplyResult;
+}
+
+interface ApplyOptions {
+  readonly allowDeletes?: boolean;
+  readonly confirmForeground?: string;
+  readonly suspended?: () => boolean;
 }
 
 const MAX_MANAGED_FILES = 5_000;
@@ -70,13 +95,13 @@ const MAX_REMOTE_DELETES = 10;
 const textExtension = /\.(md|txt)$/i;
 
 /** The preview and apply use the same bounded batch, including deletion decisions. */
-export function nextBatch(plan: SyncPlan, prefix: string, allowDeletes: boolean): {
+export function nextBatch(plan: SyncPlan, prefix: string, allowDeletes: boolean, includeUploads = true): {
   pulls: PlannedChange[]; pushes: PlannedChange[]; deferredPulls: PlannedChange[];
   deletionAllowed: boolean; skippedDeletes: number;
 } {
   const incoming = plan.items.filter(item => item.side === "pull" && !item.deferred);
   const deferredPulls = plan.items.filter(item => item.side === "pull" && item.deferred);
-  const candidates = plan.items.filter(item => item.side === "push");
+  const candidates = includeUploads ? plan.items.filter(item => item.side === "push") : [];
   const deletions = candidates.filter(item => item.local === null).length;
   const tracked = Math.max(1, plan.previouslyTracked);
   const deletionAllowed = deletions > 0 && deletions < MAX_REMOTE_DELETES && deletions < tracked && deletions / tracked <= 0.2;
@@ -222,20 +247,24 @@ export class SyncEngine {
   }
 
   private async preparePreview(snapshot: RemoteSnapshot, initial: SyncState, suspended?: () => boolean): Promise<SyncPlan> {
-    let state = initial;
+    const state = await this.prepareState(snapshot, initial, suspended);
+    const plan = await this.makePlan(snapshot, state, suspended);
+    this.latestPlan = plan;
+    return plan;
+  }
+
+  private async prepareState(snapshot: RemoteSnapshot, state: SyncState, suspended?: () => boolean): Promise<SyncState> {
     this.ensureRunning(suspended);
     this.verifyBinding(state, snapshot);
     if (state.head && state.head !== snapshot.head &&
       (!this.remote.isAncestor || !await this.remote.isAncestor(state.head, snapshot.head, snapshot.repository.id))) {
       throw new SyncError("conflict", "目标分支已更换或历史不可确认；为避免丢文件，已停止同步。请检查分支或重新绑定。");
     }
-    // A branch may have been created by someone else. With no content baseline,
-    // compare both sides as a new binding. Only apply acknowledges that preview.
-    state = await this.reconcile(state, snapshot);
+    // A newly initialized branch has no baseline. Only an explicit apply can approve it.
     this.ensureRunning(suspended);
-    const plan = await this.makePlan(snapshot, state, suspended);
-    this.latestPlan = plan;
-    return plan;
+    const reconciled = await this.reconcile(state, snapshot);
+    this.ensureRunning(suspended);
+    return reconciled;
   }
 
   private definiteRejection(error: unknown): error is SyncError {
@@ -258,12 +287,12 @@ export class SyncEngine {
     });
   }
 
-  apply(plan: SyncPlan, options: { allowDeletes?: boolean; suspended?: () => boolean } = {}): Promise<ApplyResult> {
+  apply(plan: SyncPlan, options: ApplyOptions = {}): Promise<ApplyResult> {
     return this.exclusive(async () => {
       if (plan !== this.latestPlan) throw new SyncError("conflict", "预览已经失效，请重新预览。");
       this.latestPlan = undefined;
       this.ensureRunning(options.suspended);
-      let state = await this.store.load();
+      const state = await this.store.load();
       const current = await this.remote.snapshot();
       this.ensureRunning(options.suspended);
       this.verifyBinding(state, current);
@@ -272,83 +301,135 @@ export class SyncEngine {
       }
       const live = await this.makePlan(current, state, options.suspended);
       if (!this.sameActions(plan.items, live.items)) throw new SyncError("conflict", "本地文件或待审状态已变化，请重新预览。");
-      const anchors = new Map(state.anchors);
-      // Only independently confirmed equal paths are advanced here; unresolved paths keep their baseline.
-      for (const [path, oid] of this.equalAnchors.get(live) ?? []) {
-        if (oid) anchors.set(path, oid); else anchors.delete(path);
-      }
-      state = { ...state, repositoryId: current.repository.id, head: current.head, anchors: [...anchors] };
-      delete state.initialization;
-      await this.store.save(state);
-      let pulled = 0, uploaded = 0, skipped = 0;
-      let publication: Publication | undefined;
-      // Do not silently add a file if a deferred tab closed after the preview.
-      const batch = nextBatch(plan, this.connection.prefix, options.allowDeletes === true);
-      const { pulls } = batch;
-      skipped += batch.skippedDeletes + batch.deferredPulls.length;
-
-      for (const item of pulls) {
-        this.ensureRunning(options.suspended);
-        if (!item.remote) continue; // Incoming deletes are never part of the executable plan.
-        if (this.vault.isPullDeferred?.(item.path)) { skipped++; continue; }
-        const bytes = await this.verifiedRead(this.remote, item.remote);
-        this.ensureRunning(options.suspended);
-        const local = await this.checkedLocal(item.path, item.local, current.head);
-        this.ensureRunning(options.suspended);
-        if (local === undefined || !await this.vault.write(item.path, local, bytes)) {
-          skipped++;
-          continue;
-        }
-        anchors.set(item.path, item.remote.oid);
-        state = { ...state, anchors: [...anchors] };
-        await this.store.save(state);
-        pulled++;
-      }
-
-      if (batch.pushes.length > 0) {
-        if (state.pending || this.connection.access !== "write" || !current.repository.private) {
-          throw new SyncError("permission", "当前发布未获准：请检查 OAuth 模式、仓库可见性和待审状态。");
-        }
-        const changes: RemoteChange[] = [];
-        const effects: PendingEffect[] = [];
-        for (const item of batch.pushes) {
-          this.ensureRunning(options.suspended);
-          const bytes = await this.checkedLocal(item.path, item.local, current.head);
-          if (bytes === undefined) throw new SyncError("conflict", "本地文件刚刚发生变化，未发送写请求，请重新预览。");
-          const path = repositoryPath(this.connection.prefix, item.path);
-          changes.push({ path, before: item.remote, bytes: bytes ?? undefined });
-          effects.push({ path, after: item.local });
-        }
-        this.ensureRunning(options.suspended);
-        const pending: Pending = { id: randomId(), parent: current.head, repositoryId: current.repository.id, effects };
-        state = { ...state, pending };
-        await this.store.save(state);
-        if (this.stopped || options.suspended?.()) {
-          const unsent = { ...state }; delete unsent.pending;
-          await this.store.save(unsent);
-          throw new SyncError("cancelled", "同步已暂停，未发送远端写请求。");
-        }
-        let sent = false;
-        try {
-          publication = await this.remote.publish(current, changes, pending.id, () => {
-            this.ensureRunning(options.suspended);
-            sent = true;
-          });
-        } catch (error) {
-          // Preflight may fail before a send; after it, require a definite rejection.
-          if (!sent || this.definiteRejection(error)) {
-            const rejected = { ...state }; delete rejected.pending;
-            await this.store.save(rejected);
-            throw error;
-          }
-          throw new SyncError("unknown-write", "远端写入结果未知。已保留记录；下次预览会核对提交，不会重复上传。");
-        }
-        await this.verifyPublication(publication, pending);
-        state = await this.finalize(state, pending, publication);
-        uploaded = effects.length;
-      }
-      return { pulled, uploaded, skipped, more: Math.max(0, live.items.length - pulled - uploaded - skipped), publication };
+      return this.executePlan(plan, live, current, state, options);
     });
+  }
+
+  syncForeground(options: ForegroundOptions): Promise<ForegroundSyncResult> {
+    return this.exclusive(async () => {
+      this.ensureRunning(options.suspended);
+      const initial = await this.store.load();
+      if (!isForegroundApproved(initial, options.approval)) {
+        throw new SyncError("config", "请先确认此仓库、分支和同步范围的首次预览。");
+      }
+      this.latestPlan = undefined;
+      this.latestInitialization = undefined;
+      this.ensureRunning(options.suspended);
+      const snapshot = await this.remote.snapshot();
+      const state = await this.prepareState(snapshot, initial, options.suspended);
+      const plan = await this.makePlan(snapshot, state, options.suspended, options.mayUpload());
+      const result = await this.executePlan(plan, plan, snapshot, state, { suspended: options.suspended, mayUpload: options.mayUpload });
+      return { plan, result };
+    });
+  }
+
+  private async executePlan(plan: SyncPlan, live: SyncPlan, current: RemoteSnapshot, state: SyncState,
+    options: ApplyOptions & { readonly mayUpload?: () => boolean }): Promise<ApplyResult> {
+    const anchors = new Map(state.anchors);
+    let changed = state.head !== current.head || state.repositoryId !== current.repository.id || Boolean(state.initialization);
+    this.ensureRunning(options.suspended);
+    for (const [path, oid] of this.equalAnchors.get(live) ?? []) {
+      if (oid && anchors.get(path) !== oid) { anchors.set(path, oid); changed = true; }
+      else if (oid === null && anchors.delete(path)) changed = true;
+    }
+    state = { ...state, repositoryId: current.repository.id, head: current.head, anchors: [...anchors] };
+    delete state.initialization;
+    if (changed || options.mayUpload === undefined) await this.store.save(state);
+    let pulled = 0, uploaded = 0;
+    let publication: Publication | undefined;
+    const canRun = () => !this.stopped && !options.suspended?.();
+    // An explicit preview's deferred paths stay outside its approved batch.
+    const batch = nextBatch(plan, this.connection.prefix, options.allowDeletes === true, options.mayUpload?.() !== false);
+    let skipped = batch.skippedDeletes + batch.deferredPulls.length;
+    for (const item of batch.pulls) {
+      this.ensureRunning(options.suspended);
+      if (!item.remote || this.vault.isPullDeferred?.(item.path)) { skipped++; continue; }
+      const bytes = await this.verifiedRead(this.remote, item.remote);
+      this.ensureRunning(options.suspended);
+      const local = await this.checkedLocal(item.path, item.local, current.head);
+      this.ensureRunning(options.suspended);
+      if (local === undefined || !await this.vault.write(item.path, local, bytes, canRun)) { skipped++; continue; }
+      anchors.set(item.path, item.remote.oid);
+      state = { ...state, anchors: [...anchors] };
+      await this.store.save(state);
+      pulled++;
+    }
+
+    if (batch.pushes.length > 0 && options.mayUpload?.() !== false) {
+      const out = await this.publishBatch(current, batch.pushes, state, options);
+      if (out) {
+        ({ state, publication } = out);
+        uploaded = batch.pushes.length;
+      }
+    }
+    if (options.confirmForeground && options.confirmForeground !== state.foregroundApproval) {
+      this.ensureRunning(options.suspended);
+      await this.store.save({ ...state, foregroundApproval: options.confirmForeground });
+    }
+    return {
+      pulled, uploaded, skipped, publication,
+      more: Math.max(0, live.items.length - pulled - uploaded - skipped),
+      morePulls: pulled > 0 && live.items.filter(item => item.side === "pull" && !item.deferred).length > batch.pulls.length,
+      morePushes: uploaded > 0 && publication?.mode === "direct" && options.mayUpload?.() !== false &&
+        live.items.filter(item => item.side === "push" && item.local !== null).length > batch.pushes.length,
+    };
+  }
+
+  private async publishBatch(current: RemoteSnapshot, items: readonly PlannedChange[], state: SyncState,
+    options: ApplyOptions & { readonly mayUpload?: () => boolean }): Promise<{ state: SyncState; publication: Publication } | undefined> {
+    if (state.pending || this.connection.access !== "write" || !current.repository.private) {
+      throw new SyncError("permission", "当前发布未获准：请检查 OAuth 模式、仓库可见性和待审状态。");
+    }
+    const changedDuringQuiet = new Error();
+    const changes: RemoteChange[] = [];
+    const effects: PendingEffect[] = [];
+    for (const item of items) {
+      this.ensureRunning(options.suspended);
+      if (options.mayUpload?.() === false) return;
+      const bytes = await this.checkedLocal(item.path, item.local, current.head);
+      if (bytes === undefined) {
+        if (options.mayUpload?.() === false) return;
+        throw new SyncError("conflict", "本地文件刚刚发生变化，未发送写请求，请重新预览。");
+      }
+      const path = repositoryPath(this.connection.prefix, item.path);
+      changes.push({ path, before: item.remote, bytes: bytes ?? undefined });
+      effects.push({ path, after: item.local });
+    }
+    this.ensureRunning(options.suspended);
+    if (options.mayUpload?.() === false) return;
+    const pending: Pending = { id: randomId(), parent: current.head, repositoryId: current.repository.id, effects };
+    const journal = { ...state, pending };
+    await this.store.save(journal);
+    let sent = false;
+    let publication: Publication;
+    try {
+      this.ensureRunning(options.suspended);
+      if (options.mayUpload?.() === false) throw changedDuringQuiet;
+      publication = await this.remote.publish(current, changes, pending.id, async () => {
+        this.ensureRunning(options.suspended);
+        if (options.mayUpload?.() === false) throw changedDuringQuiet;
+        // Last check after the provider's preflight: a missed file event is not permission
+        // to send a stale snapshot. From this point on, later edits are next batch's work.
+        for (const item of items) {
+          if (await this.checkedLocal(item.path, item.local, current.head) === undefined) {
+            if (options.mayUpload?.() === false) throw changedDuringQuiet;
+            throw new SyncError("conflict", "本地文件在发送前发生变化，未上传这批内容。");
+          }
+          this.ensureRunning(options.suspended);
+          if (options.mayUpload?.() === false) throw changedDuringQuiet;
+        }
+        sent = true;
+      });
+    } catch (error) {
+      if (!sent || this.definiteRejection(error)) {
+        await this.store.save(state);
+        if (error === changedDuringQuiet) return;
+        throw error;
+      }
+      throw new SyncError("unknown-write", "远端写入结果未知。已保留记录；下次同步会核对提交，不会重复上传。");
+    }
+    await this.verifyPublication(publication, pending);
+    return { state: await this.finalize(journal, pending, publication), publication };
   }
 
   private verifyBinding(state: SyncState, snapshot: RemoteSnapshot): void {
@@ -434,7 +515,7 @@ export class SyncEngine {
 
   private readonly equalAnchors = new WeakMap<SyncPlan, Map<string, string | null>>();
 
-  private async makePlan(snapshot: RemoteSnapshot, state: SyncState, suspended?: () => boolean): Promise<SyncPlan> {
+  private async makePlan(snapshot: RemoteSnapshot, state: SyncState, suspended?: () => boolean, scanUploads = true): Promise<SyncPlan> {
     const locals = new Map(this.vault.list().map(e => [e.path, e]));
     const remotes = this.project(snapshot);
     assertNoPathAliases(new Set([...locals.keys(), ...remotes.keys()]));
@@ -450,14 +531,22 @@ export class SyncEngine {
       if (!isPortablePath(path) || r?.kind === "unsupported" || (l && l.size > MAX_FILE_BYTES) || (r?.size !== undefined && r.size > MAX_FILE_BYTES)) {
         blocked.push({ path, reason: "不支持的路径、对象类型或文件大小。" }); continue;
       }
-      const bytes = l ? await this.vault.read(path) : null;
+      const b = anchors.get(path) ?? null;
+      const remote = r?.oid ?? null;
+      // Pull-only polls don't rehash notes whose remote version is unchanged.
+      if (!scanUploads && remote === b && l) continue;
+      let bytes: Uint8Array | null;
+      try { bytes = l ? await this.vault.read(path) : null; }
+      catch {
+        this.ensureRunning(suspended);
+        blocked.push({ path, reason: "无法安全读取本地文件；未将其视为删除。" });
+        continue;
+      }
       this.ensureRunning(suspended);
       if ((l && !bytes) || (bytes && (bytes.length > MAX_FILE_BYTES || isLfsPointer(bytes)))) {
         blocked.push({ path, reason: "无法读取本地文件，或文件是 LFS 指针/超出大小限制。" }); continue;
       }
-      const b = anchors.get(path) ?? null;
       const local = bytes ? await blobOid(bytes, snapshot.head) : null;
-      const remote = r?.oid ?? null;
       if (local === remote) { equal.set(path, local); continue; }
       if ((b === null || local === b) && local === null && r) {
         items.push({ path, side: "pull", local, remote: r, size: r.size ?? 0, deferred: this.vault.isPullDeferred?.(path) }); continue;

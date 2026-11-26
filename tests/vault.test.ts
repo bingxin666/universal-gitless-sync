@@ -60,6 +60,21 @@ describe("guarded Obsidian pull", () => {
     expect(h.text()).toBe("old");
   });
 
+  it("rechecks foreground availability inside Vault.process and clears its write marker", async () => {
+    const h = setup();
+    let guardCalls = 0;
+    const canWrite = () => {
+      if (++guardCalls === 1) return true;
+      expect(h.vault.isWriting("Note.md")).toBe(true);
+      expect(h.vault.isWriting("Other.md")).toBe(false);
+      return false;
+    };
+    expect(await h.vault.write("Note.md", utf8("old"), utf8("new"), canWrite)).toBe(false);
+    expect(h.process).toHaveBeenCalledOnce();
+    expect(h.text()).toBe("old");
+    expect(h.vault.isWriting("Note.md")).toBe(false);
+  });
+
   it("updates a closed unchanged note but does not replace other saved bytes", async () => {
     const h = setup();
     h.setText("other editor wrote this");
