@@ -1,23 +1,23 @@
 # Universal Gitless Sync
 
-OAuth-only vault sync for Obsidian desktop and mobile. The first version supports **GitHub.com and GitLab** (including compatible self-managed GitLab). It does not install Git, expose a local `.git` directory, or relay notes through a plugin service.
+OAuth-only vault sync for Obsidian. It supports **GitHub.com and compatible GitLab instances** without installing Git, creating a local `.git` directory, or sending your notes through a hosted relay.
 
-> **开发预览版**：首版仅支持 GitHub.com 和 GitLab，使用 OAuth 设备授权，不需要 PAT。请先用专用私有仓库和测试 Vault；GitLab 上传只创建待审分支，需要在 GitLab 手动合并。自托管建议 GitLab 17.9+。目前没有随插件预置 OAuth 应用，也没有在手机实机上验证完整流程。
+> **开发预览版**：GitHub 和 GitLab 都能在目标分支没有变化时合批直推，不需要 PAT、Client Secret 或手动 MR。GitLab 读写用户升级后需重新授权、确认同步范围；旧基线和未确认写入会保留。先用专用私有仓库和测试 Vault。GitLab.com 移动端直推不支持；桌面已跑通本地 Git 协议测试，真实私有 GitLab 写入仍待验收。
 
-> **Preview release.** Start with a disposable vault and a dedicated private repository. Back up both ends. Automated tests use test doubles; mobile sign-in and real private-repository writes still need end-to-end acceptance. Use an OAuth application you control; the plugin never asks for a PAT, password, or client secret.
+> **Preview release.** Start with a test vault and dedicated private repository, and back up both ends. Use an OAuth application you control. The plugin never asks for a PAT, password, or client secret. Live private-repository writes and mobile Obsidian have not been end-to-end validated.
 
 | Provider | Sign-in | Downloads | Uploads |
 |---|---|---|---|
 | GitHub.com | GitHub App Device Flow | Fixed branch snapshot | One conditional commit, rejected if the target head changed |
-| GitLab.com / self-managed (17.9+, enabled Device Grant) | Public OAuth application Device Flow | Fixed branch snapshot | A new `ugs-sync/…` review branch, then **you** open and merge an MR in GitLab. Ordinary uploads never write directly to the target branch. |
+| GitLab.com / compatible self-managed (17.9+, Device Grant enabled) | Public OAuth application Device Flow | Fixed branch snapshot | One conditional fast-forward to the target branch via Git over HTTPS; no staging branch or MR. See the desktop and mobile requirements below. |
 
 ## Install a local build
 
-Requires **Obsidian 1.11.5+** and **Node.js 22+** for building (not for running the mobile plugin).
+Requires **Obsidian 1.11.5+**. Building from source uses **Node.js 22+**. Neither the desktop nor mobile plugin requires the Git command-line client.
 
 ```sh
 npm ci
-npm run check
+npm run build
 ```
 
 Copy `main.js`, `manifest.json`, and `styles.css` to `<vault>/<Obsidian config folder>/plugins/universal-gitless-sync/` (normally `.obsidian/plugins/universal-gitless-sync/`). You can also get those three files from the **universal-gitless-sync** artifact of a successful [GitHub Actions run](https://github.com/bingxin666/universal-gitless-sync/actions). Reload Obsidian and enable **Universal Gitless Sync** in Community plugins. On mobile, copy the same three files using the OS file manager before enabling it. This source repository is not an Obsidian Community directory listing.
@@ -26,7 +26,7 @@ Copy `main.js`, `manifest.json`, and `styles.css` to `<vault>/<Obsidian config f
 
 Create a dedicated private repository on the forge and enter its repository path and target branch (usually `main`), not a Git URL. The default sync prefix is `vault`, so unrelated root files such as a README stay out of the vault. Use an empty prefix only if the entire repository is meant to be managed.
 
-**Completely empty repositories:** You do not need to add a README first. After OAuth, the plugin verifies that the configured repository has no branches, then asks you once to initialize it. The initial commit creates only the fixed hidden file `.universal-gitless-sync`; no note is uploaded until you apply the separate sync preview. The selected branch must match the forge's initial/default branch. A missing or incorrect branch in an already initialized repository is never auto-created. A public or read-only repository, an unverified empty state, or a branch rule rejecting the first commit requires initialization on the forge. If the response is lost, reopen the preview; it checks the branch before offering any action. The check and create-only write are separate requests: if another tool initializes the target branch in between, the forge can append the harmless marker without overwriting any existing content. The plugin does not accept a non-root response as a successful first commit. Ordinary GitLab uploads still use the review branch, not this initialization path.
+**Completely empty repositories:** You do not need to add a README first. After OAuth, the plugin verifies that the configured repository has no branches, then asks you once to initialize it. The initial commit creates only the fixed hidden file `.universal-gitless-sync`; no note is uploaded until you apply the separate sync preview. The selected branch must match the forge's initial/default branch. A missing or incorrect branch in an already initialized repository is never auto-created. A public or read-only repository, an unverified empty state, or a branch rule rejecting the first commit requires initialization on the forge. If the response is lost, reopen the preview; it checks the branch before offering any action. The check and create-only write are separate requests: if another tool initializes the target branch in between, the forge can append the harmless marker without overwriting any existing content. The plugin does not accept a non-root response as a successful first commit. This separate bootstrap is not the conditional push used for ordinary GitLab uploads.
 
 ### GitHub.com
 
@@ -36,9 +36,13 @@ Create a dedicated private repository on the forge and enter its repository path
 
 ### GitLab
 
-1. [Register an OAuth application](https://docs.gitlab.com/integration/oauth_provider/) on the exact GitLab instance. Make it public (**Confidential** unchecked) and allow the **device_code** grant if configurable. Enable `api` for upload or `read_api` for import; `write_repository` is for Git over HTTP, not REST commits. `api` is broad, so use a dedicated limited account if appropriate.
-2. Enter the public **Application ID** in the plugin. Fill `group/subgroup/project`, the instance's HTTPS root (including its deployment subpath if applicable), and the target branch. Use a phone-reachable instance with a trusted certificate. The OAuth and API routes must not redirect to a different HTTP endpoint; self-managed proxies must permit cross-origin API and token requests from Obsidian.
-3. Click **保存并授权**, follow the device-code link in your system browser, and return to Obsidian. The plugin does not request or accept the application's secret. After a staged upload, open **预览同步** (Preview and sync) for the MR link, then review and merge in GitLab. With autosync on, a subsequent remote check recognizes the merge and lets the next upload proceed.
+1. [Register an OAuth application](https://docs.gitlab.com/integration/oauth_provider/) on the exact GitLab instance. Make it public (**Confidential** unchecked) and enable the device grant if the instance makes it configurable. For read/write, enable **`api` and `write_repository`**; read-only uses `read_api`. `api` is a broad scope: use a dedicated account with limited project access if appropriate.
+2. Enter the public **Application ID**, `group/subgroup/project`, the instance's HTTPS root (including any deployment subpath), and the target branch. Choose a private repository and a branch your account is [allowed to push to](https://docs.gitlab.com/user/project/repository/branches/protected/). GitLab still enforces branch protection, push rules and hooks; the plugin does not change them or fall back to a merge request. Prefer a dedicated sync branch if your main branch requires review.
+3. Click **保存并授权** (Save and authorize), complete the device-code flow, then confirm the sync preview. GitLab read/write connections from older builds must do this again to grant `write_repository` and approve direct pushes. The upgrade preserves your existing baseline and pending transactions. Check your GitLab profile's **Commit email**: your display name and that configured email become part of Git history. Choose GitLab's private commit email if you do not want your personal address recorded.
+
+**Desktop:** GitLab Smart HTTP uses a direct, certificate-verified HTTPS connection to the configured instance, with no redirects or proxy fallback. The server must support Git over HTTPS with [OAuth access tokens](https://docs.gitlab.com/api/oauth2/#access-git-over-https-with-access-token), SHA-1, protocol v0, shallow fetch and the `tree:0` filter. The plugin retrieves just the pinned commit and checks the full listing against its tree hash before preparing the next commit. It sends one update with the old OID; only an unchanged target branch can accept it.
+
+**Mobile:** GitLab.com does not expose the needed CORS headers for its Git endpoints, so direct push is not supported there on mobile. Use desktop for uploads. A self-managed instance must allow the Obsidian WebView's origin on both Smart HTTP GET/POST routes (including preflights for `Authorization` and `Content-Type`), as well as on the API and OAuth token endpoints; reachability, a trusted HTTPS certificate and device testing are required. There is no credential-bearing CORS workaround. Read-only does not use Smart HTTP.
 
 ## Sync and recover
 
@@ -46,13 +50,13 @@ Confirm the first **Preview and sync** for the exact repository, branch and vaul
 
 - **Automatic:** Uploads wait until **60 seconds after the last observed edit or saved file change** in scope. Each change restarts the timer. Changes go in one commit per bounded batch, with no empty commits; large sets can take more than one batch. Remote checks run independently every **2 minutes** so you can receive other files while editing. Sync pauses when Obsidian is hidden or offline and catches up when it is visible and online again. There is no OS background service. If Obsidian misses a file event, use the ribbon to sync saved changes now.
 - **Immediate:** Click the left ribbon icon **同步至 GitHub / GitLab** or run **Sync now**. After first confirmation, it skips the upload wait and runs one guarded batch without automatically deleting files. Unsaved editor buffers are never forced to save. You can keep this shortcut but switch off **前台自动同步** (Foreground autosync) in settings.
-- **Review:** Use **Preview and sync** or click the desktop sync status to see deferred or conflicting paths, explicitly confirm eligible remote deletions, or open the pending GitLab review. GitLab creates only one waiting review branch at a time; merging into the target branch stays a human action. Other safe downloads can continue while uploads wait.
+- **Preview:** Use **Preview and sync** or click the desktop sync status to see deferred or conflicting paths, or explicitly confirm eligible remote deletions. For a GitLab review left by an older build, finish or detach it in the preview before starting new uploads. Other safe downloads can continue while uploads wait.
 
 - A conflict never picks a winner automatically. Compare your vault copy and the remote version and resolve them manually. Downloads skip open Markdown tabs and recheck the saved bytes inside Obsidian's guarded write. Uploads use a snapshot of saved file bytes: an edit made after the request starts remains local and is compared on the next run.
 - It does not delete local files. A few remote deletes can be explicitly selected from the preview after a baseline exists; bulk or all-file deletion stays blocked. Renames are not first-class operations in this MVP.
 - Markdown (`.md`), `.txt`, and ordinary image/PDF attachments are in scope. Hidden and application-config directories, repository metadata, workflows, unsupported Git object modes, and LFS pointers are excluded/blocked. Attachments can be added; existing attachments are not overwritten on pull. Existing text is only updated when safe byte-exact UTF-8 and Obsidian's guarded write are available.
 - Limits: 5 MiB per file, up to 50 transfers per batch, and 5,000 managed files. Automatic uploads can scan the managed files once per batch; ordinary pull checks skip rehashing files unchanged remotely. No archive, submodules, Git LFS, or automatic merge. Don't run another automatic sync against the same vault.
-- If a write timed out, reopen the preview: there is a device-local transaction record, and the plugin checks for a matching commit rather than resending. If positive evidence is unavailable, writes stay blocked. Do not erase the record to re-send blindly. A known GitLab review can be detached after it is handled manually; detaching never deletes the review branch.
+- If a write timed out, reopen the preview. For GitLab, the plugin records the exact intended commit before sending and only marks it synced when that commit is on the target branch (or in its history) and its file changes match. Finding an object on its own is not enough. If the outcome cannot be proved, uploads stay blocked; the plugin does not blindly resend. You can detach a confirmed legacy GitLab review after handling it manually; that never deletes its branch.
 
 ## Privacy and network use
 
@@ -60,6 +64,6 @@ The plugin contacts `github.com` for device authorization and `api.github.com` f
 
 ## Development
 
-`npm run typecheck` checks strict TypeScript; `npm test` runs the Vitest suite; `npm run build` creates the browser-target bundle. Only Obsidian's public plugin API is required on mobile. The desktop file adapter additionally fails closed when it cannot validate local filesystem boundaries. See the [research notes](<gitless-sync-research.md>) for provider evidence and the wider project's (not implemented here) design ideas.
+`npm run check` runs Vitest, strict TypeScript checks and the production build. Integration tests use a local Git executable to exercise `git http-backend` against temporary repositories, including a competing push and a lost response; they do not contact GitLab or use real credentials. Mobile Smart HTTP needs a WebView with `DecompressionStream`. See the [research notes](<gitless-sync-research.md>) for provider evidence and earlier design options.
 
 [MIT license](<LICENSE>).

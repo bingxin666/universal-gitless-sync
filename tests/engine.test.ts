@@ -3,7 +3,7 @@ import { SyncEngine, emptyState, nextBatch } from "../src/engine";
 import type { LocalVault, Pending, StateStore, SyncPlan, SyncState } from "../src/engine";
 import { INITIALIZATION_CONTENT, INITIALIZATION_PATH, MAX_BATCH_CONTENT_BYTES, MAX_BATCH_FILES, SyncError } from "../src/model";
 import type {
-  Connection, EmptyRemote, ErrorCode, Publication, RemoteChange, RemoteEntry, RemoteRepository, RemoteSnapshot, RepoIdentity,
+  BeforePublish, Connection, EmptyRemote, ErrorCode, Publication, RemoteChange, RemoteEntry, RemoteRepository, RemoteSnapshot, RepoIdentity,
 } from "../src/model";
 import { blobOid, equalBytes } from "../src/safety";
 
@@ -84,8 +84,10 @@ class FakeRemote implements RemoteRepository {
   readonly ancestors = new Set<string>();
   evidence: Publication | null = null;
   publishError?: unknown;
+  /** Optional exact id passed to the engine before sending a direct push. */
+  expectedOid?: string;
   /** Return a publication that contradicts the adapter contract, to exercise the post-publish check. */
-  publicationFault?: "mode" | "oid";
+  publicationFault?: "mode" | "oid" | "different-oid";
   /** Commit the change and then fail, modelling a lost response for a write that did land. */
   landBeforeThrow = false;
   /** Holds every snapshot call until opened; used for the concurrency guard. */
@@ -123,14 +125,14 @@ class FakeRemote implements RemoteRepository {
     return bytes;
   }
 
-  async publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void | Promise<void>): Promise<Publication> {
+  async publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: BeforePublish): Promise<Publication> {
     this.onPublishPreflight?.();
-    if (beforeSend) await beforeSend();
+    await beforeSend?.(this.expectedOid);
     this.publishes.push({ id, parent: snapshot.head, changes });
     this.onPublish?.();
     const error = this.publishError;
     if (error !== undefined && !this.landBeforeThrow) throw error;
-    const head = nextCommitOid(snapshot.head);
+    const head = this.expectedOid ?? nextCommitOid(snapshot.head);
     const entries = new Map(snapshot.entries);
     for (const change of changes) {
       if (change.bytes === undefined) { entries.delete(change.path); continue; }
@@ -150,6 +152,7 @@ class FakeRemote implements RemoteRepository {
       : { mode: "direct" as const, oid: head };
     if (this.publicationFault === "mode") return { ...reported, mode: this.mode === "review" ? "direct" : "review" };
     if (this.publicationFault === "oid") return { ...reported, oid: "not-a-commit" };
+    if (this.publicationFault === "different-oid") return { ...reported, oid: UNRELATED };
     return reported;
   }
 
@@ -1133,7 +1136,65 @@ describe("unknown-write journal", () => {
   });
 });
 
-describe("GitLab review mode", () => {
+describe("GitLab direct-write journal", () => {
+  const binding = { provider: "gitlab", baseUrl: "https://gitlab.com" } as const;
+
+  it("will not send a GitLab write without an exact commit to journal", async () => {
+    const ctx = await pushSetup(binding);
+    await expectSyncError(ctx.engine.apply(await ctx.engine.preview()), "local");
+    expect(ctx.remote.publishes).toEqual([]);
+    expect(ctx.store.state.pending).toBeUndefined();
+  });
+
+  it("keeps the exact candidate pending if it exists but is not on the target branch", async () => {
+    const ctx = await pushSetup(binding);
+    ctx.remote.expectedOid = HEAD1;
+    ctx.remote.publishError = new Error("acknowledgement lost");
+    ctx.remote.onPublish = () => expect(ctx.store.state.pending?.expectedOid).toBe(HEAD1);
+    await expectSyncError(ctx.engine.apply(await ctx.engine.preview()), "unknown-write");
+
+    await ctx.remote.commit(HEAD1, { "vault/Notes/Log.md": "v2 local" });
+    // Even equal content at an unrelated head does not positively identify this write.
+    await ctx.remote.commit(UNRELATED, { "vault/Notes/Log.md": "v2 local" });
+    ctx.remote.ancestors.add(`${HEAD0}->${UNRELATED}`);
+    ctx.remote.head = UNRELATED;
+    const restarted = ctx.restart();
+    const waiting = await restarted.preview();
+    expect(waiting.pending?.expectedOid).toBe(HEAD1);
+    expect((await restarted.apply(waiting)).uploaded).toBe(0);
+    expect(ctx.remote.ancestryChecks).toContainEqual([HEAD1, UNRELATED, REPO.id]);
+    expect(ctx.remote.evidenceChecks).toEqual([]);
+    expect(ctx.remote.publishes).toHaveLength(1);
+    expect(ctx.store.state.pending?.expectedOid).toBe(HEAD1);
+  });
+
+  it("does not accept a different well-formed commit ID as the result", async () => {
+    const ctx = await pushSetup(binding);
+    ctx.remote.expectedOid = HEAD1;
+    ctx.remote.publicationFault = "different-oid";
+    await expectSyncError(ctx.engine.apply(await ctx.engine.preview()), "unknown-write");
+    expect(ctx.store.state.pending?.expectedOid).toBe(HEAD1);
+    expect(ctx.store.state.head).toBe(HEAD0);
+    expect((await ctx.restart().preview()).pending).toBeUndefined();
+    expect(ctx.store.state.head).toBe(HEAD1);
+    expect(ctx.remote.publishes).toHaveLength(1);
+  });
+
+  it("keeps the journal when the exact published commit contradicts the planned effects", async () => {
+    const ctx = await pushSetup(binding);
+    ctx.remote.expectedOid = HEAD1;
+    ctx.remote.publishError = new Error("connection reset");
+    await expectSyncError(ctx.engine.apply(await ctx.engine.preview()), "unknown-write");
+    await ctx.remote.commit(HEAD1, { "vault/Notes/Log.md": "unrelated content" });
+    ctx.remote.ancestors.add(`${HEAD0}->${HEAD1}`);
+    ctx.remote.head = HEAD1;
+    await expectSyncError(ctx.restart().preview(), "unknown-write");
+    expect(ctx.store.state.pending?.expectedOid).toBe(HEAD1);
+    expect(ctx.remote.publishes).toHaveLength(1);
+  });
+});
+
+describe("GitLab legacy review recovery", () => {
   async function reviewPending() {
     const ctx = await pushSetup({ provider: "gitlab", baseUrl: "https://gitlab.com" }, "review");
     const plan = await ctx.engine.preview();
@@ -1180,8 +1241,25 @@ describe("GitLab review mode", () => {
     expect(ctx.remote.evidenceChecks).toHaveLength(0);
   });
 
-  it("continues pulling if the target contains the review commit and then changes the same note", async () => {
+  it("recovers an old unacknowledged staging write after upgrading to direct pushes", async () => {
     const ctx = await reviewPending();
+    const { publication, ...legacyJournal } = pendingOf(ctx.store.state);
+    ctx.store.state.pending = legacyJournal;
+    ctx.remote.mode = "direct";
+    ctx.remote.evidence = publication ?? null;
+    const restarted = ctx.restart();
+    const waiting = await restarted.preview();
+    expect(waiting.pending?.publication).toEqual(publication);
+    expect(ctx.store.state.head).toBe(HEAD0);
+    expect(ctx.remote.evidenceChecks).toEqual([[ctx.pendingId, HEAD0, REPO.id]]);
+    const applied = await restarted.apply(waiting);
+    expect(applied.uploaded).toBe(0);
+    expect(ctx.remote.publishes).toHaveLength(1);
+  });
+
+  it("continues pulling after an upgraded connection observes a merge and a later edit", async () => {
+    const ctx = await reviewPending();
+    ctx.remote.mode = "direct";
     await ctx.remote.commit(MERGED, { "vault/Notes/Log.md": "updated after merge" });
     ctx.remote.head = MERGED;
     ctx.remote.ancestors.add(`${HEAD0}->${MERGED}`);

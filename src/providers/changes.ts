@@ -1,17 +1,14 @@
 import { MAX_BATCH_CONTENT_BYTES, MAX_BATCH_FILES, MAX_FILE_BYTES, SyncError } from "../model";
 import type { RemoteChange, RemoteSnapshot } from "../model";
-import { assertRelativePath, joinRepoPath } from "./support";
+import { assertRelativePath } from "./support";
 
 /**
  * Turns engine changes into the two operations every provider understands:
  * "write these bytes" and "this path must be gone".
  *
- * Path convention: when the adapter is bound with a non-empty `prefix`,
- * `RemoteSnapshot.entries` keys and `RemoteChange.path` are BOTH relative to
- * that directory, and the prefix is appended exactly once here on the way out.
- * With an empty prefix (how src/repository.ts binds it, leaving the vault
- * mapping to the engine) paths are already full repository paths and pass
- * through unchanged.
+ * The adapter's snapshot keys and change paths are relative to its scope.
+ * Each adapter adds its prefix when constructing the write. The plugin binds
+ * adapters to the root and handles the vault-to-repository mapping in the engine.
  *
  * Unsupported entries are rejected here rather than being mistaken for
  * deletions, and a declared remote `before` entry must still match the pinned
@@ -36,16 +33,14 @@ export interface PlannedChangeSet {
 }
 
 /**
- * Raw-byte budget for one batch. Both providers carry file contents as base64
- * (a 4/3 expansion) inside a JSON envelope, so the raw budget is derived from
- * the request limit rather than assuming it.
+ * Shared raw-byte budget for one batch. GitHub still needs space for base64
+ * and JSON; the GitLab pack writer also checks its serialized size.
  */
 export const MAX_PLAN_BYTES = MAX_BATCH_CONTENT_BYTES;
 
 export function planChanges(
   snapshot: RemoteSnapshot,
   changes: readonly RemoteChange[],
-  prefix: string,
 ): PlannedChangeSet {
   if (!Array.isArray(changes)) throw new SyncError("local", "变更列表无效。");
   if (changes.length === 0) throw new SyncError("local", "没有需要发布的变更。");
@@ -63,7 +58,7 @@ export function planChanges(
     if (seen.has(path)) throw new SyncError("local", "同一批变更包含重复路径。");
     seen.add(path);
 
-    const remote = snapshot.entries.get(joinRepoPath(prefix, path));
+    const remote = snapshot.entries.get(path);
     const before = change.before;
     if (before !== undefined) {
       if (before.path !== path) throw new SyncError("local", "变更的前置条目与路径不一致。");

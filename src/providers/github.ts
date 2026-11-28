@@ -455,7 +455,7 @@ class GithubRepository implements RemoteRepository {
       throw new SyncError("permission", "只允许向私有仓库发布内容。");
     }
 
-    const plan = planChanges(snapshot, changes, this.config.prefix);
+    const plan = planChanges(snapshot, changes);
     const vars = this.commitVariables(snapshot, plan, transaction);
     const body = JSON.stringify({
       query:

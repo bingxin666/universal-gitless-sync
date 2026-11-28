@@ -538,7 +538,8 @@ class SyncSettings extends PluginSettingTab {
       .addOption("github", "GitHub.com").addOption("gitlab", "GitLab")
       .setValue(draft.provider).onChange(value => { draft.provider = value === "gitlab" ? "gitlab" : "github";
         instance.settingEl.toggle(draft.provider === "gitlab"); }));
-    const instance = new Setting(root).setName("GitLab 实例地址").setDesc("允许 HTTPS 部署子路径；不要附上 /api/v4。")
+    const instance = new Setting(root).setName("GitLab 实例地址")
+      .setDesc("可填 HTTPS 部署子路径，不含 /api/v4。GitLab.com 请用桌面端直推；手机可用只读模式。")
       .addText(text => text.setPlaceholder("https://gitlab.com").setValue(draft.baseUrl).onChange(v => { draft.baseUrl = v; }));
     instance.settingEl.toggle(draft.provider === "gitlab");
     new Setting(root).setName("仓库路径").setDesc("GitHub：owner/repo；GitLab：group/subgroup/project。")
@@ -549,8 +550,8 @@ class SyncSettings extends PluginSettingTab {
       .addText(text => text.setValue(draft.prefix).onChange(v => { draft.prefix = v; }));
     new Setting(root).setName("OAuth Client ID").setDesc("仅填公开的应用标识。GitHub 使用启用了 Device Flow 的 GitHub App；GitLab 使用允许 device_code 的非机密应用。")
       .addText(text => text.setValue(draft.clientId).onChange(v => { draft.clientId = v; }));
-    new Setting(root).setName("访问模式").setDesc("GitLab 的 REST 写权限需 api scope；只读仅请求 read_api。公开仓库始终禁止上传。")
-      .addDropdown(d => d.addOption("write", "读写（GitLab 写待审分支）").addOption("read", "只读")
+    new Setting(root).setName("访问模式").setDesc("GitLab 条件直推需 api 和 write_repository，并要求账号有目标分支的直推权限；只读仅请求 read_api。公开仓库禁止上传。")
+      .addDropdown(d => d.addOption("write", "读写（直接同步到目标分支）").addOption("read", "只读")
         .setValue(draft.access).onChange(v => { draft.access = v === "read" ? "read" : "write"; }));
     new Setting(root).addButton(button => button.setButtonText("保存连接").onClick(() => {
       try { this.plugin.saveDraft(draft); new Notice("本机连接已保存。"); }
@@ -562,7 +563,7 @@ class SyncSettings extends PluginSettingTab {
     this.status = root.createEl("p", { cls: "ugs-status", text: "正在检查本机授权…" });
     this.updateStatus();
     new Setting(root).setName("前台自动同步")
-      .setDesc(`首次预览确认后，停更 ${DEFAULT_QUIET_MS / 1000} 秒合批上传；不自动删除，也不自动合并 GitLab。`)
+      .setDesc(`首次预览确认后，停更 ${DEFAULT_QUIET_MS / 1000} 秒合批上传；不自动删除或覆盖冲突文件。`)
       .addToggle(toggle => toggle.setValue(this.plugin.automaticEnabled).onChange(value => {
         try { this.plugin.setAutomatic(value); }
         catch (error) { toggle.setValue(this.plugin.automaticEnabled); new Notice(notice(error)); }
@@ -691,10 +692,9 @@ class PreviewModal extends Modal {
     const pulls = items.filter(i => i.side === "pull");
     const pushes = items.filter(i => i.side === "push");
     const deleted = pushes.filter(i => i.local === null).length;
-    const isReview = connection.provider === "gitlab";
     root.createEl("p", { cls: "ugs-status", text: `${snapshot.repository.path} · ${connection.branch} · ${snapshot.head.slice(0, 10)} · ${snapshot.repository.private ? "私有" : "公开 / 只读"}` });
     root.createEl("p", { text: `同步范围：Vault → ${connection.prefix || "仓库根目录"}（仅支持的文件类型）` });
-    root.createEl("p", { text: `待下载 ${pulls.length} 项，待${isReview ? "提交审阅" : "上传"} ${pushes.length} 项，需处理 ${blocked.length} 项。每次最多逐批处理 ${MAX_BATCH_FILES} 项。` });
+    root.createEl("p", { text: `待下载 ${pulls.length} 项，待上传 ${pushes.length} 项，需处理 ${blocked.length} 项。每批最多处理 ${MAX_BATCH_FILES} 项。` });
     if (this.plan.initial) root.createEl("p", { text: "首次绑定：同路径、不同内容的文件会保留两端，不推导删除。" });
     if (!this.runtime.approved) root.createEl("p", { text: this.plugin.automaticEnabled
       ? "确认后，本机可在 Obsidian 前台自动同步上述仓库、分支和同步范围。可在插件设置中关闭。"
@@ -710,8 +710,9 @@ class PreviewModal extends Modal {
     if (pending) {
       const warn = root.createDiv({ cls: "ugs-warning" });
       warn.createEl("p", { text: pending.publication?.mode === "review"
-        ? "有一个 GitLab 待审分支。合并后重新预览；在目标分支内容对上之前不会继续新的上传。"
+        ? "旧版本留下一个 GitLab 待审分支。合并后重新预览，或人工处理后停止跟踪。"
         : "上次写入结果未知，现已暂停新的上传。可重新预览核对远端；不会盲目重发。" });
+      if (pending.expectedOid) warn.createEl("p", { text: `待核对的提交：${pending.expectedOid.slice(0, 12)}` });
       if (pending.publication?.mode === "review") {
         const url = pending.publication.reviewUrl && safeReviewUrl(pending.publication.reviewUrl, connection);
         if (url) appendLink(warn, "打开待审合并请求", url);
@@ -744,7 +745,7 @@ class PreviewModal extends Modal {
       }
       if (blocked.length > 120) detail.createEl("p", { text: "此处仅显示前 120 个需处理文件。" });
     }
-    if (isReview && pushes.length) root.createEl("p", { text: "上传只创建一个新的待审分支，不直接修改该目标分支。" });
+    if (connection.provider === "gitlab" && pushes.length) root.createEl("p", { text: "上传只在目标分支仍指向所读取的版本时推进，不建待审分支、不强推。" });
     if (deleted && nextBatch(this.plan, connection.prefix, false).deletionAllowed) {
       new Setting(root).setName(`允许少量远端删除（${deleted} 项候选）`).setDesc("默认关；开启后，本批拟删除的路径会出现在上方清单。")
         .addToggle(toggle => toggle.setValue(false).onChange(v => { allow = v; renderBatch(); }));

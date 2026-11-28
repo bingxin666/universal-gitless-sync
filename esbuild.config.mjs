@@ -8,7 +8,9 @@ const options = {
   format: "cjs",
   platform: "browser",
   target: ["es2020", "safari15", "chrome89"],
-  external: ["obsidian", "node:fs/promises"],
+  // Desktop-only Node modules stay external and are required lazily at runtime,
+  // so mobile bundles never try to resolve them.
+  external: ["obsidian", "node:fs/promises", "node:https"],
   sourcemap: watch ? "inline" : false,
   minify: false,
   logLevel: "info",

@@ -8,11 +8,14 @@ import { inManagedScope, isOid, isPortablePath, sha256Text } from "./safety";
 
 export async function bindingKeys(connection: Connection): Promise<{ state: string; auth: string }> {
   const binding = [connection.provider, connection.baseUrl, connection.repository.toLowerCase(), connection.branch, connection.prefix];
+  const authorization = [...binding, connection.clientId, connection.access];
+  // The old GitLab grant covered REST only. Require a new grant and preview for
+  // direct writes, but keep the same baseline and journal (including old MR writes).
+  if (connection.provider === "gitlab" && connection.access === "write") authorization.push("gitlab-conditional-push-v1");
   const [state, auth] = await Promise.all([
     sha256Text(JSON.stringify(binding)),
-    sha256Text(JSON.stringify([...binding, connection.clientId, connection.access])),
+    sha256Text(JSON.stringify(authorization)),
   ]);
-  // A different public client ID or read/write selection must not clear the pending journal.
   return { state, auth };
 }
 
@@ -76,7 +79,10 @@ function readPending(value: unknown, connection: Connection, configDir: string):
   }
   const publication = p.publication === undefined ? undefined : readPublication(p.publication, connection);
   if (publication === null) return null;
-  return { id: p.id, parent: p.parent, repositoryId: p.repositoryId, effects, publication };
+  const expectedOid = p.expectedOid;
+  if (expectedOid !== undefined && (connection.provider !== "gitlab" || !isOid(expectedOid) ||
+    expectedOid.length !== 40 || p.parent.length !== 40 || expectedOid === p.parent || /^0+$/.test(expectedOid) || publication)) return null;
+  return { id: p.id, parent: p.parent, repositoryId: p.repositoryId, effects, publication, expectedOid };
 }
 
 /** Obsidian's per-vault device-local store, not synced with the project or config. */

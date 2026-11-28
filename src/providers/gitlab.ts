@@ -2,7 +2,6 @@ import {
   INITIALIZATION_CONTENT,
   INITIALIZATION_MESSAGE,
   INITIALIZATION_PATH,
-  MAX_BATCH_FILES,
   MAX_FILE_BYTES,
   MAX_REQUEST_BYTES,
   MAX_TREE_ENTRIES,
@@ -10,6 +9,7 @@ import {
   header,
 } from "../model";
 import type {
+  BeforePublish,
   Connection,
   EmptyRemote,
   HttpResponse,
@@ -24,8 +24,10 @@ import type {
 import { ApiClient, unknownWrite } from "./http";
 import type { RequestPhase } from "./http";
 import { planChanges } from "./changes";
-import type { PlannedChangeSet } from "./changes";
 import type { ProviderConfig } from "./config";
+import { buildGitCommit } from "./git-objects";
+import type { GitTreeRecord } from "./git-objects";
+import { GitLabSmartHttp } from "./gitlab-http";
 import { normalizeConnection, webUrlFor } from "./config";
 import {
   asArray,
@@ -50,10 +52,9 @@ import {
 /**
  * GitLab.com / self-managed adapter.
  *
- * Reads are pinned to a full commit SHA and paged defensively. Ordinary uploads
- * use a deterministic staging branch created from the pinned head, then the
- * user merges it. The only direct write is an explicitly confirmed empty
- * repository's fixed initialization marker.
+ * Reads use REST pinned to a commit. Writes to an existing branch verify its
+ * base commit and tree independently, then conditionally advance just that ref
+ * with Git Smart HTTP. Old staging branches are read only to recover v0.1 writes.
  */
 
 /** Page size for tree paging; GitLab caps this endpoint at 100. */
@@ -71,7 +72,7 @@ export const GITLAB_STAGING_PREFIX = "ugs-sync/";
 interface GitLabTreeEntry {
   readonly path: string;
   readonly mode: string;
-  readonly type: string;
+  readonly type: GitTreeRecord["type"];
   readonly oid: string;
   readonly size?: number;
 }
@@ -163,9 +164,11 @@ export function parseNextPageFromLink(
 }
 
 class GitlabRepository implements RemoteRepository {
-  readonly mode = "review" as const;
+  readonly mode = "direct" as const;
 
   private readonly api: ApiClient;
+  private readonly git: GitLabSmartHttp;
+  private readonly fullTrees = new WeakMap<RemoteSnapshot, readonly GitTreeRecord[]>();
   private readonly config: ProviderConfig;
   private readonly apiOrigin: string;
   private projectNumericId: string | null = null;
@@ -174,6 +177,7 @@ class GitlabRepository implements RemoteRepository {
   constructor(config: ProviderConfig, transport: Transport, getAccessToken: () => Promise<string>) {
     this.config = config;
     this.api = new ApiClient({ transport, getAccessToken, origin: config.apiBase });
+    this.git = new GitLabSmartHttp(`${webUrlFor(config, config.repository)}.git`, transport, getAccessToken);
     this.apiOrigin = new URL(config.apiBase).origin;
   }
 
@@ -186,8 +190,10 @@ class GitlabRepository implements RemoteRepository {
       const commit = await this.readCommit(project, head);
       if (commit === null) throw new SyncError("not-found", "指定的提交不存在。");
     }
-    const entries = await this.treeEntries(head);
-    return { repository, head, entries };
+    const { entries, fullTree } = await this.treeEntries(head);
+    const snapshot = { repository, head, entries };
+    this.fullTrees.set(snapshot, fullTree);
+    return snapshot;
   }
 
   async read(entry: RemoteEntry): Promise<Uint8Array> {
@@ -213,57 +219,59 @@ class GitlabRepository implements RemoteRepository {
     snapshot: RemoteSnapshot,
     changes: readonly RemoteChange[],
     id: string,
-    beforeSend?: () => void | Promise<void>,
+    beforeSend?: BeforePublish,
   ): Promise<Publication> {
     const transaction = assertTransactionId(id);
     if (!this.config.canWrite) throw new SyncError("permission", "当前连接是只读模式，不能发布。");
-
-    const repository = await this.identity(true);
-    if (repository.id !== snapshot.repository.id) {
-      throw new SyncError("conflict", "远端仓库身份已变化，请重新绑定后再同步。");
+    await this.verifyWritable(snapshot.repository.id);
+    const baseEntries = this.fullTrees.get(snapshot);
+    if (!baseEntries) throw new SyncError("local", "直推需要由当前连接读取的固定快照，请重新预览。");
+    const base = snapshot.head;
+    if (!/^[a-f0-9]{40}$/.test(base) || /^0+$/.test(base)) {
+      throw new SyncError("config", "GitLab 条件直推目前只支持 SHA-1 仓库。");
     }
-    if (!repository.private) {
-      throw new SyncError("permission", "只允许向私有仓库发布内容。");
-    }
 
-    const plan = planChanges(snapshot, changes, this.config.prefix);
-    const project = await this.requireProject();
-    const staged = stagingBranch(transaction);
-
-    // The staging branch name is deterministic: an existing branch means an
-    // earlier attempt may already have succeeded. Verify it instead of forcing.
-    const existing = await this.findStagedPublication(project, staged, transaction, snapshot.head);
-    if (existing !== null) return this.reviewPublication(existing, staged);
-
-    const body = JSON.stringify({
-      branch: staged,
-      start_sha: snapshot.head,
-      commit_message: commitMessage(transaction),
-      force: false,
-      actions: this.actions(plan),
+    const plan = planChanges(snapshot, changes);
+    const ref = `refs/heads/${this.config.branch}`;
+    const baseTree = await this.git.verifyBase(ref, base);
+    const author = await this.commitAuthor();
+    const commit = await buildGitCommit({ baseCommit: base, baseTree, baseEntries,
+      changes: [
+        ...plan.writes.map(change => ({ path: joinRepoPath(this.config.prefix, change.path), bytes: change.bytes })),
+        ...plan.deletes.map(change => ({ path: joinRepoPath(this.config.prefix, change.path) })),
+      ],
+      author, timestamp: Math.floor(Date.now() / 1000), message: commitMessage(transaction),
     });
-    // Measure the serialised request in UTF-8 bytes: `String.length` counts
-    // UTF-16 units and would under-report non-ASCII paths and base64 boundaries.
-    if (encodeUtf8(body).length > MAX_REQUEST_BYTES) {
-      throw new SyncError("limit", "提交请求超过大小上限。");
-    }
+    await this.git.push(ref, base, commit.oid, commit.pack, async expected => {
+      await this.verifyWritable(snapshot.repository.id);
+      await beforeSend?.(expected);
+    });
+    // A reported write must also be visible on this project's target branch,
+    // not just in its object store. A newer descendant is fine.
+    try {
+      const tip = await this.branchHead();
+      if (tip === commit.oid || await this.isAncestor(commit.oid, tip, snapshot.repository.id)) {
+        return { mode: "direct", oid: commit.oid };
+      }
+    } catch { /* The send succeeded or is ambiguous; keep the journal. */ }
+    throw unknownWrite("GitLab 已返回推送结果，但尚无法确认目标分支包含该提交。已保留恢复记录。");
+  }
 
-    const response = await this.api.send(`${project}/repository/commits`, {
-      method: "POST",
-      body,
-      contentType: "application/json",
-      limit: MAX_REQUEST_BYTES,
-      beforeSend,
-    }, "write");
+  private async verifyWritable(id: string): Promise<void> {
+    const repository = await this.identity(true);
+    if (repository.id !== id) throw new SyncError("conflict", "远端仓库身份已变化，请重新绑定后再同步。");
+    if (!repository.private) throw new SyncError("permission", "只允许向私有仓库发布内容。");
+  }
 
-    const record = asRecord(parseJsonBody(response, "write"), "提交结果");
-    const oid = serverObjectId(record["id"], "提交对象");
-    const parents = asArray(record["parent_ids"], "提交父对象");
-    if (parents.length !== 1 || serverObjectId(parents[0], "父提交") !== snapshot.head ||
-      !hasExactTransactionTrailer(asString(record["message"], "提交消息"), transaction)) {
-      throw unknownWrite("已收到暂存提交响应，但父提交或事务标记不符；保留恢复记录。");
+  private async commitAuthor(): Promise<{ name: string; email: string }> {
+    const response = await this.api.send("/user", {}, "read");
+    const user = asRecord(parseJsonBody(response, "read"), "GitLab 账号资料");
+    const email = user["commit_email"];
+    if (typeof email !== "string" || !/^[^\s<>\x00-\x1f\x7f@]+@[^\s<>\x00-\x1f\x7f@]+$/.test(email) || email.length > 254) {
+      throw new SyncError("config", "无法读取有效的 GitLab 提交邮箱。请在 GitLab 个人设置配置提交邮箱（可用平台生成的私密邮箱）。");
     }
-    return this.reviewPublication(oid, staged);
+    const name = (typeof user["name"] === "string" ? user["name"] : "").replace(/[<>\x00-\x1f\x7f]/g, " ").trim();
+    return { name: name || "Universal Gitless Sync", email };
   }
 
   async findPublication(id: string, parent: string, repositoryId: string): Promise<Publication | null> {
@@ -483,30 +491,9 @@ class GitlabRepository implements RemoteRepository {
     if (record === null) return null;
     if (!hasExactTransactionTrailer(asString(record["message"], "提交消息"), transaction)) return null;
     const parents = asArray(record["parent_ids"], "提交父对象");
-    if (parents.length === 0) return null;
+    if (parents.length !== 1) return null;
     if (serverObjectId(parents[0], "父提交") !== parent) return null;
     return oid;
-  }
-
-  private actions(plan: PlannedChangeSet): readonly Record<string, string>[] {
-    const total = plan.writes.length + plan.deletes.length;
-    if (total > MAX_BATCH_FILES) throw new SyncError("limit", `单批变更不能超过 ${MAX_BATCH_FILES} 项。`);
-    const prefix = this.config.prefix;
-    const actions: Record<string, string>[] = [];
-    for (const write of plan.writes) {
-      actions.push({
-        // `create` fails on an existing path and `update` fails on a new one,
-        // so the action must reflect what the pinned snapshot showed.
-        action: write.exists ? "update" : "create",
-        file_path: joinRepoPath(prefix, write.path),
-        content: encodeBase64(write.bytes),
-        encoding: "base64",
-      });
-    }
-    for (const deletion of plan.deletes) {
-      actions.push({ action: "delete", file_path: joinRepoPath(prefix, deletion.path) });
-    }
-    return actions;
   }
 
   private async identity(refresh = false): Promise<RepoIdentity> {
@@ -566,9 +553,11 @@ class GitlabRepository implements RemoteRepository {
     return branch;
   }
 
-  private async treeEntries(head: string): Promise<ReadonlyMap<string, RemoteEntry>> {
+  private async treeEntries(head: string): Promise<{ entries: ReadonlyMap<string, RemoteEntry>; fullTree: readonly GitTreeRecord[] }> {
     const project = await this.requireProject();
     const entries = new Map<string, RemoteEntry>();
+    const fullTree: GitTreeRecord[] = [];
+    const seenPaths = new Set<string>();
     const seenPages = new Set<string>();
     let page = 1;
     let promised = false;
@@ -583,7 +572,7 @@ class GitlabRepository implements RemoteRepository {
         // A page promised by the paging indicators arrived empty: the walk is
         // incomplete, so refuse instead of reporting an empty/short tree.
         if (promised) throw new SyncError("protocol", "目录分页缺少内容，已停止同步。");
-        return entries;
+        return { entries, fullTree };
       }
 
       const firstItem = treeEntry(list[0]);
@@ -594,6 +583,10 @@ class GitlabRepository implements RemoteRepository {
 
       for (const value of list) {
         const item = value === list[0] ? firstItem : treeEntry(value);
+        if (fullTree.length >= MAX_TREE_ENTRIES) throw new SyncError("limit", "目录条目数量超过同步上限。");
+        if (seenPaths.has(item.path)) throw protocolError("目录条目重复");
+        seenPaths.add(item.path);
+        fullTree.push(item);
         if (item.type === "tree") continue;
         const relative = stripPrefix(item.path, this.config.prefix);
         if (relative === null) continue;
@@ -615,7 +608,7 @@ class GitlabRepository implements RemoteRepository {
 
       // A proxy can hide paging headers or lower the page size. Without
       // an explicit terminal X-Next-Page, prove the end using an empty page.
-      if (header(response, "x-next-page")?.trim() === "") return entries;
+      if (header(response, "x-next-page")?.trim() === "") return { entries, fullTree };
       promised = false;
       page += 1;
     }

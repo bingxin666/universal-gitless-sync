@@ -2,6 +2,8 @@
 
 调研日期：2026-11-26（Asia/Shanghai）。范围：GitHub.com、GitLab.com / Self-Managed、Gitea、Forgejo；Obsidian 桌面、iOS / iPadOS、Android。本文只做设计与文献/公开源码核验，不含插件实现，不是实机兼容认证：没有在这些平台登录、写入测试仓库或运行手机 App。
 
+> **实现更新（2026-11-28）**：下文保留原有 REST 待审方案的调研。当前插件的 GitLab 普通上传已改用 Git Smart HTTP 的旧 OID 条件直推；授权、平台要求和验收状态以 [README](<README.md>) 为准。
+
 ## 1. 推荐方案与范围
 
 **首版走 HTTPS API，不安装 Git、不建本地 `.git`，不要求自建同步服务。用一套三方比较与恢复逻辑、四个仓库适配器和两种 OAuth 授权流程。不提供 PAT、静态凭据输入或自动生成密钥的入口：GitHub.com / 支持的 GitLab 用 Device Flow；Gitea / Forgejo 用公有客户端 Authorization Code + PKCE。移动端 HTTPS 回调页只交接一次性授权码，不参与同步。**

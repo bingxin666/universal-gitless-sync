@@ -20,6 +20,8 @@ export interface Pending {
   readonly parent: string;
   readonly repositoryId: string;
   readonly effects: readonly PendingEffect[];
+  /** Exact candidate when the adapter assembled the Git commit before publishing. */
+  readonly expectedOid?: string;
   readonly publication?: Publication;
 }
 export interface SyncState {
@@ -397,19 +399,28 @@ export class SyncEngine {
     }
     this.ensureRunning(options.suspended);
     if (options.mayUpload?.() === false) return;
-    const pending: Pending = { id: randomId(), parent: current.head, repositoryId: current.repository.id, effects };
-    const journal = { ...state, pending };
-    await this.store.save(journal);
+    let pending: Pending = { id: randomId(), parent: current.head, repositoryId: current.repository.id, effects };
+    let journal: SyncState | undefined;
     let sent = false;
     let publication: Publication;
     try {
       this.ensureRunning(options.suspended);
       if (options.mayUpload?.() === false) throw changedDuringQuiet;
-      publication = await this.remote.publish(current, changes, pending.id, async () => {
+      publication = await this.remote.publish(current, changes, pending.id, async expectedOid => {
+        if (journal) throw new SyncError("unknown-write", "拒绝重发这一批同步请求。");
         this.ensureRunning(options.suspended);
         if (options.mayUpload?.() === false) throw changedDuringQuiet;
-        // Last check after the provider's preflight: a missed file event is not permission
-        // to send a stale snapshot. From this point on, later edits are next batch's work.
+        const needsOid = this.connection.provider === "gitlab" && this.remote.mode === "direct";
+        if (needsOid || expectedOid !== undefined) {
+          if (!needsOid || !isOid(expectedOid) || expectedOid.length !== 40 || pending.parent.length !== 40 ||
+            expectedOid === pending.parent || /^0+$/.test(expectedOid)) {
+            throw new SyncError("local", "直推提交编号缺失或无效，未发送请求。");
+          }
+          pending = { ...pending, expectedOid };
+        }
+        journal = { ...state, pending };
+        await this.store.save(journal);
+        // Last check after preflight and journaling, so a missed edit event cannot silently send stale bytes.
         for (const item of items) {
           if (await this.checkedLocal(item.path, item.local, current.head) === undefined) {
             if (options.mayUpload?.() === false) throw changedDuringQuiet;
@@ -422,12 +433,13 @@ export class SyncEngine {
       });
     } catch (error) {
       if (!sent || this.definiteRejection(error)) {
-        await this.store.save(state);
+        if (journal) await this.store.save(state);
         if (error === changedDuringQuiet) return;
         throw error;
       }
       throw new SyncError("unknown-write", "远端写入结果未知。已保留记录；下次同步会核对提交，不会重复上传。");
     }
+    if (!journal || !sent) throw new SyncError("unknown-write", "远端报告提交但未经过写入确认，不能更新本机基线。");
     await this.verifyPublication(publication, pending);
     return { state: await this.finalize(journal, pending, publication), publication };
   }
@@ -440,10 +452,14 @@ export class SyncEngine {
     }
   }
 
-  private async verifyPublication(publication: Publication, pending: Pending): Promise<void> {
-    if (publication.mode !== this.remote.mode || !isOid(publication.oid)) throw new SyncError("unknown-write", "提交结果无法确认，已保留恢复记录。");
+  private async verifyPublication(publication: Publication, pending: Pending, recoverySnapshot?: RemoteSnapshot): Promise<void> {
+    const legacyReview = recoverySnapshot && this.connection.provider === "gitlab" && !pending.expectedOid && publication.mode === "review";
+    if ((!legacyReview && publication.mode !== this.remote.mode) || !isOid(publication.oid) ||
+      (pending.expectedOid !== undefined && publication.oid !== pending.expectedOid)) {
+      throw new SyncError("unknown-write", "提交结果无法确认，已保留恢复记录。");
+    }
     let published: RemoteSnapshot;
-    try { published = await this.remote.snapshot(publication.oid); }
+    try { published = recoverySnapshot?.head === publication.oid ? recoverySnapshot : await this.remote.snapshot(publication.oid); }
     catch { throw new SyncError("unknown-write", "提交已返回，但尚无法核对远端内容。已保留恢复记录，不会自动重试。"); }
     if (published.repository.id !== pending.repositoryId || published.head !== publication.oid ||
       !this.hasEffects(published, pending.effects)) {
@@ -484,11 +500,20 @@ export class SyncEngine {
     if (!pending) return state;
     if (pending.repositoryId !== snapshot.repository.id) throw new SyncError("conflict", "恢复记录属于另一个仓库，已暂停同步。");
     if (!pending.publication) {
-      const found = await this.remote.findPublication(pending.id, pending.parent, pending.repositoryId);
+      let found: Publication | null;
+      if (pending.expectedOid) {
+        // An object can exist without ever reaching the branch (e.g. a rejected push).
+        // Check the exact object against this pinned target head, never a bounded history scan.
+        if (pending.expectedOid !== snapshot.head &&
+          (pending.parent === snapshot.head || !await this.remote.isAncestor?.(pending.expectedOid, snapshot.head, pending.repositoryId))) return state;
+        found = { mode: "direct", oid: pending.expectedOid };
+      } else {
+        found = await this.remote.findPublication(pending.id, pending.parent, pending.repositoryId);
+      }
       if (!found) return state;
-      await this.verifyPublication(found, pending);
-      if (found.mode === "direct" && found.oid !== snapshot.head &&
-        (!this.remote.isAncestor || !await this.remote.isAncestor(found.oid, snapshot.head, pending.repositoryId))) {
+      await this.verifyPublication(found, pending, snapshot);
+      if (!pending.expectedOid && found.mode === "direct" && found.oid !== snapshot.head &&
+        !await this.remote.isAncestor?.(found.oid, snapshot.head, pending.repositoryId)) {
         throw new SyncError("conflict", "恢复期间远端分支已变化。未清除写入记录，请重新预览。");
       }
       state = await this.finalize(state, pending, found);
@@ -501,7 +526,7 @@ export class SyncEngine {
       if (!this.hasEffects(snapshot, pending.effects)) {
         if (review.oid === snapshot.head || pending.parent === snapshot.head ||
           !await this.remote.isAncestor?.(review.oid, snapshot.head, pending.repositoryId)) return state;
-        await this.verifyPublication(review, pending);
+        await this.verifyPublication(review, pending, snapshot);
       }
       const anchors = new Map(state.anchors);
       this.recordEffects(anchors, pending.effects);

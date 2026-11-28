@@ -60,6 +60,8 @@ export interface Publication {
   readonly reviewUrl?: string;
 }
 
+export type BeforePublish = (expectedOid?: string) => void | Promise<void>;
+
 export interface RemoteRepository {
   readonly mode: "direct" | "review";
   snapshot(oid?: string): Promise<RemoteSnapshot>;
@@ -68,9 +70,9 @@ export interface RemoteRepository {
   /** Rechecks repository identity, privacy and emptiness; sends one create-only seed write. */
   initialize?(target: EmptyRemote, beforeSend?: () => void): Promise<string>;
   read(entry: RemoteEntry): Promise<Uint8Array>;
-  /** Call beforeSend after preflight and immediately before the mutation leaves the transport.
+  /** Call beforeSend once after preflight and before transmission, with the exact planned commit OID if known.
    * Both mutation methods report an ambiguous send or response as unknown-write. */
-  publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: () => void | Promise<void>): Promise<Publication>;
+  publish(snapshot: RemoteSnapshot, changes: readonly RemoteChange[], id: string, beforeSend?: BeforePublish): Promise<Publication>;
   /** Return positive evidence only; null does not imply a previous write failed. */
   findPublication(id: string, parent: string, repositoryId: string): Promise<Publication | null>;
   /** True only for verified reachability of ancestor from the pinned head. */
@@ -82,6 +84,8 @@ export interface HttpRequest {
   readonly method?: "GET" | "POST" | "PUT" | "HEAD";
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
+  /** Binary Smart HTTP body, mutually exclusive with a text body. */
+  readonly binaryBody?: Uint8Array;
   /** Resource budget: the transport must refuse larger bodies when possible. */
   readonly limit?: number;
 }

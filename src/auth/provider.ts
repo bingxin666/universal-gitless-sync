@@ -64,7 +64,7 @@ export function resolveEndpoints(connection: Connection): ProviderEndpoints {
     deviceUrl: `${root}${GITLAB_DEVICE_PATH}`,
     tokenUrl: `${root}${GITLAB_TOKEN_PATH}`,
     verifyUrl: `${root}${GITLAB_VERIFY_PATH}`,
-    scope: connection.access === "write" ? "api" : "read_api",
+    scope: connection.access === "write" ? "api write_repository" : "read_api",
   };
 }
 

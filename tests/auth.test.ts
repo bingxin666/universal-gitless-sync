@@ -177,7 +177,7 @@ describe("device authorization request", () => {
       storage,
     );
     await write.authorize();
-    expect(transport.fields()["scope"]).toBe("api");
+    expect(transport.fields()["scope"]).toBe("api write_repository");
     expect(transport.last().url).toBe("https://git.example.com/gitlab/oauth/authorize_device");
   });
 

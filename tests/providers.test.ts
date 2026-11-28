@@ -645,7 +645,7 @@ describe("GitHub.com publish (CAS)", () => {
     const repository = createRepository(githubConnection(), transport, token);
     const existing: RemoteEntry = { path: "old.md", oid: BLOB_A, kind: "file", size: 5 };
     const updated: RemoteEntry = { path: "keep.md", oid: BLOB_B, kind: "file", size: 3 };
-    const snapshot = snapshotFixture({ "notes/old.md": existing, "notes/keep.md": updated });
+    const snapshot = snapshotFixture({ "old.md": existing, "keep.md": updated });
 
     const publication = await repository.publish(
       snapshot,
@@ -758,8 +758,8 @@ describe("GitHub.com publish (CAS)", () => {
     const transport = githubWriteTransport();
     const repository = createRepository(githubConnection(), transport, token);
     const snapshot = snapshotFixture({
-      "notes/a.md": { path: "a.md", oid: BLOB_B, kind: "file", size: 3 },
-      "notes/run.sh": { path: "run.sh", oid: BLOB_A, kind: "unsupported", size: 5 },
+      "a.md": { path: "a.md", oid: BLOB_B, kind: "file", size: 3 },
+      "run.sh": { path: "run.sh", oid: BLOB_A, kind: "unsupported", size: 5 },
     });
 
     await expectSyncError(
@@ -1184,259 +1184,6 @@ describe("GitLab blob reads", () => {
 /* GitLab writes                                                       */
 /* ------------------------------------------------------------------ */
 
-function gitlabSnapshot(entries: Record<string, RemoteEntry> = {}): RemoteSnapshot {
-  return {
-    repository: { id: "777", path: "group/sub/vault", private: true, webUrl: "https://gitlab.com/group/sub/vault" },
-    head: GL_HEAD,
-    entries: new Map(Object.entries(entries)),
-  };
-}
-
-function gitlabWriteTransport(options: {
-  readonly commit?: (body: unknown) => HttpResponse;
-  readonly visibility?: string;
-  readonly existingBranch?: () => HttpResponse;
-  readonly commitLookup?: () => HttpResponse;
-} = {}): FakeTransport {
-  return new FakeTransport((recorded) => {
-    const path = recorded.url.pathname;
-    if (path.endsWith("/projects/group%2Fsub%2Fvault")) {
-      return gitlabIdentityResponse(options.visibility ? { visibility: options.visibility } : {});
-    }
-    if (path.endsWith("/repository/branches/ugs-sync%2F" + TXN)) {
-      return options.existingBranch ? options.existingBranch() : json(404, { message: "404 Branch Not Found" });
-    }
-    if (path.endsWith("/repository/commits") && recorded.method === "POST") {
-      const parsed = JSON.parse(recorded.body ?? "{}") as unknown;
-      return options.commit
-        ? options.commit(parsed)
-        : json(201, {
-            id: "7".repeat(40),
-            message: `Universal Gitless Sync\n\n${transactionTrailer(TXN)}`,
-            parent_ids: [GL_HEAD],
-          });
-    }
-    if (path.includes("/repository/commits/")) {
-      return options.commitLookup ? options.commitLookup() : json(404, {});
-    }
-    if (path.endsWith("/repository/commits")) return json(200, []);
-    return json(404, { message: "404 Not Found" });
-  });
-}
-
-describe("GitLab staged publication", () => {
-  it("creates a unique ugs-sync branch from the pinned head with force:false", async () => {
-    const transport = gitlabWriteTransport();
-    const repository = createRepository(gitlabConnection(), transport, token);
-    const publication = await repository.publish(
-      gitlabSnapshot(),
-      [changeWrite("a.md", "fresh"), changeWrite("b.md", "more")],
-      TXN,
-    );
-
-    expect(publication.mode).toBe("review");
-    expect(publication.oid).toBe("7".repeat(40));
-
-    const post = transport.calls.find((call) => call.method === "POST");
-    expect(post).toBeDefined();
-    const body = JSON.parse(post?.body ?? "{}") as {
-      branch: string;
-      start_sha: string;
-      force: boolean;
-      commit_message: string;
-      actions: { action: string; file_path: string; content?: string; encoding?: string }[];
-    };
-    expect(body.branch).toBe(`ugs-sync/${TXN}`);
-    expect(body.start_sha).toBe(GL_HEAD);
-    expect(body.force).toBe(false);
-    expect(body.actions).toHaveLength(2);
-    expect(body.actions[0]?.action).toBe("create");
-    expect(body.actions[0]?.encoding).toBe("base64");
-    expect(decodeBase64(body.actions[0]?.content ?? "")).toEqual(new TextEncoder().encode("fresh"));
-    expect(body.actions[0]?.file_path).toBe("a.md");
-    expect(body.commit_message).toBe(`chore(sync): apply vault changes\n\n${transactionTrailer(TXN)}`);
-  });
-
-  it("prefixes staged action paths and emits update/delete actions from the snapshot", async () => {
-    const transport = gitlabWriteTransport();
-    const repository = createRepository(gitlabConnection({ prefix: "vault" }), transport, token);
-    const kept: RemoteEntry = { path: "keep.md", oid: BLOB_A, kind: "file", size: 5 };
-    const gone: RemoteEntry = { path: "gone.md", oid: BLOB_B, kind: "file", size: 3 };
-    await repository.publish(
-      gitlabSnapshot({ "vault/keep.md": kept, "vault/gone.md": gone }),
-      [changeWrite("keep.md", "edited", kept), { path: "gone.md", before: gone }],
-      TXN,
-    );
-    const body = JSON.parse(transport.calls.find((call) => call.method === "POST")?.body ?? "{}") as {
-      actions: { action: string; file_path: string }[];
-    };
-    expect(body.actions).toEqual([
-      { action: "update", file_path: "vault/keep.md", content: expect.any(String), encoding: "base64" },
-      { action: "delete", file_path: "vault/gone.md" },
-    ]);
-  });
-
-  it("never writes to the configured target branch", async () => {
-    const transport = gitlabWriteTransport();
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN);
-    for (const call of transport.calls) {
-      if (call.method !== "POST") continue;
-      const body = JSON.parse(call.body ?? "{}") as { branch?: string };
-      expect(body.branch).not.toBe("main");
-      expect(body.branch?.startsWith("ugs-sync/")).toBe(true);
-    }
-    expect(transport.paths().some((path) => /\/repository\/(files|commits)\/.*(main)/.test(path))).toBe(false);
-  });
-
-  it("offers a merge-request link on the configured instance", async () => {
-    const transport = gitlabWriteTransport();
-    const repository = createRepository(
-      gitlabConnection({ baseUrl: "https://git.example.com/gitlab" }),
-      new FakeTransport((recorded) => {
-        const path = recorded.url.pathname;
-        if (path === "/gitlab/api/v4/projects/group%2Fsub%2Fvault") return gitlabIdentityResponse();
-        if (path.endsWith("/repository/branches/ugs-sync%2F" + TXN)) return json(404, { message: "404" });
-        if (path === "/gitlab/api/v4/projects/777/repository/commits" && recorded.method === "POST") {
-          return json(201, {
-            id: "7".repeat(40),
-            message: `Universal Gitless Sync\n\n${transactionTrailer(TXN)}`,
-            parent_ids: [GL_HEAD],
-          });
-        }
-        if (path.endsWith("/repository/commits")) return json(200, []);
-        return json(404, {});
-      }),
-      token,
-    );
-    const publication = await repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN);
-    expect(publication.reviewUrl).toBe(
-      `https://git.example.com/gitlab/group/sub/vault/-/merge_requests/new` +
-        `?merge_request%5Bsource_branch%5D=ugs-sync%2F${TXN}` +
-        `&merge_request%5Btarget_branch%5D=main`,
-    );
-    void transport;
-  });
-
-  it("reports review mode for the repository adapter", () => {
-    const repository = createRepository(gitlabConnection(), gitlabWriteTransport(), token);
-    expect(repository.mode).toBe("review");
-  });
-
-  it("refuses to stage into a public repository", async () => {
-    const transport = gitlabWriteTransport({ visibility: "public" });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "permission");
-    expect(transport.calls.some((call) => call.method === "POST")).toBe(false);
-  });
-
-  it("refuses to stage in read-only mode", async () => {
-    const transport = gitlabWriteTransport();
-    const repository = createRepository(gitlabConnection({ access: "read" }), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "permission");
-    expect(transport.calls).toHaveLength(0);
-  });
-
-  it("verifies the returned parent and refuses a mis-parented staging commit", async () => {
-    const transport = gitlabWriteTransport({
-      commit: () =>
-        json(201, {
-          id: "7".repeat(40),
-          message: `Universal Gitless Sync\n\n${transactionTrailer(TXN)}`,
-          parent_ids: ["3".repeat(40)],
-        }),
-    });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "unknown-write");
-  });
-
-  it("verifies the returned trailer and refuses a mismatched message", async () => {
-    const transport = gitlabWriteTransport({
-      commit: () => json(201, { id: "7".repeat(40), message: "unrelated", parent_ids: [GL_HEAD] }),
-    });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "unknown-write");
-  });
-
-  it("reports 5xx during staging as unknown-write and does not retry", async () => {
-    const transport = gitlabWriteTransport({ commit: () => json(502, {}) });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "unknown-write");
-    expect(transport.calls.filter((call) => call.method === "POST")).toHaveLength(1);
-  });
-
-  it("reports a thrown transport error during staging as unknown-write", async () => {
-    let posts = 0;
-    const transport = new FakeTransport((recorded) => {
-      const path = recorded.url.pathname;
-      if (path.endsWith("/projects/group%2Fsub%2Fvault")) return gitlabIdentityResponse();
-      if (path.includes("/repository/branches/")) return json(404, { message: "404" });
-      if (recorded.method === "POST") {
-        posts += 1;
-        throw new Error("network down");
-      }
-      return json(404, {});
-    });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "unknown-write");
-    expect(posts).toBe(1);
-  });
-
-  it("returns the existing staging commit instead of forcing a duplicate branch", async () => {
-    const oid = "5".repeat(40);
-    const transport = gitlabWriteTransport({
-      existingBranch: () => json(200, { name: `ugs-sync/${TXN}`, commit: { id: oid } }),
-      commitLookup: () =>
-        json(200, {
-          id: oid,
-          message: `Universal Gitless Sync\n\n${transactionTrailer(TXN)}`,
-          parent_ids: [GL_HEAD],
-        }),
-      commit: () => {
-        throw new Error("must not create a second commit");
-      },
-    });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    const publication = await repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN);
-    expect(publication.oid).toBe(oid);
-    expect(transport.calls.some((call) => call.method === "POST")).toBe(false);
-  });
-
-  it("refuses to treat a same-named branch with a different parent as its own", async () => {
-    const oid = "5".repeat(40);
-    const transport = gitlabWriteTransport({
-      existingBranch: () => json(200, { name: `ugs-sync/${TXN}`, commit: { id: oid } }),
-      commitLookup: () =>
-        json(200, { id: oid, message: `Universal Gitless Sync\n\n${transactionTrailer(TXN)}`, parent_ids: ["8".repeat(40)] }),
-      commit: () => json(409, { message: "branch already exists" }),
-    });
-    const repository = createRepository(gitlabConnection(), transport, token);
-    await expectSyncError(repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN), "conflict");
-  });
-
-  it("offers the merge-request link on a self-managed instance and never cross-host", async () => {
-    const transport = new FakeTransport((recorded) => {
-      const path = recorded.url.pathname;
-      if (path === "/api/v4/projects/group%2Fsub%2Fvault") {
-        return gitlabIdentityResponse({ web_url: "https://gitlab.com/group/sub/vault" });
-      }
-      if (path.includes("/repository/branches/")) return json(404, {});
-      if (recorded.method === "POST") {
-        return json(201, {
-          id: "7".repeat(40),
-          message: `Universal Gitless Sync\n\n${transactionTrailer(TXN)}`,
-          parent_ids: [GL_HEAD],
-        });
-      }
-      return json(200, []);
-    });
-    const repository = createRepository(gitlabConnection({ baseUrl: "https://git.example.com" }), transport, token);
-    const publication = await repository.publish(gitlabSnapshot(), [changeWrite("a.md", "x")], TXN);
-    // The configured instance wins; the server-supplied gitlab.com url is not used.
-    expect(publication.reviewUrl?.startsWith("https://git.example.com/group/sub/vault/-/merge_requests/new")).toBe(true);
-  });
-});
-
 describe("GitLab findPublication", () => {
   it("finds the deterministic staging branch commit with an exact id and parent", async () => {
     const oid = "6".repeat(40);
@@ -1655,23 +1402,6 @@ describe("engine integration boundary", () => {
       variables: { input: { fileChanges: { additions: { path: string }[] } } };
     };
     expect(body.variables.input.fileChanges.additions.map((item) => item.path)).toEqual(["notes/deep/a.md"]);
-  });
-
-  it("applies the prefix exactly once when the adapter is bound to a directory", async () => {
-    // When a prefix is bound, snapshot entries and RemoteChange paths are BOTH
-    // relative to that directory; the adapter re-applies the prefix on write.
-    const transport = gitlabWriteTransport();
-    const repository = createRepository(gitlabConnection({ prefix: "vault" }), transport, token);
-    const entry: RemoteEntry = { path: "a.md", oid: BLOB_A, kind: "file", size: 5 };
-    await repository.publish(
-      gitlabSnapshot({ "vault/a.md": entry }),
-      [{ path: "a.md", before: entry, bytes: new TextEncoder().encode("hello") }],
-      TXN,
-    );
-    const body = JSON.parse(transport.calls.find((call) => call.method === "POST")?.body ?? "{}") as {
-      actions: { file_path: string }[];
-    };
-    expect(body.actions[0]?.file_path).toBe("vault/a.md");
   });
 
   it("projects an empty-prefix snapshot with repository-relative paths intact", async () => {
