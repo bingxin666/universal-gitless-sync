@@ -4,12 +4,14 @@ OAuth-only vault sync for Obsidian. It supports **GitHub.com and compatible GitL
 
 > **开发预览版**：GitHub 和 GitLab 都能在目标分支没有变化时合批直推，不需要 PAT、Client Secret 或手动 MR。GitLab 读写用户升级后需重新授权、确认同步范围；旧基线和未确认写入会保留。先用专用私有仓库和测试 Vault。GitLab.com 移动端直推不支持；桌面已跑通本地 Git 协议测试，真实私有 GitLab 写入仍待验收。
 
-> **Preview release.** Start with a test vault and dedicated private repository, and back up both ends. Use an OAuth application you control. The plugin never asks for a PAT, password, or client secret. Live private-repository writes and mobile Obsidian have not been end-to-end validated.
+> **Preview release.** Start with a test vault and dedicated private repository, and back up both ends. Use an OAuth application you control or one your organization has set up for this plugin. The plugin never asks for a PAT, password, or client secret. Live private-repository writes and mobile Obsidian have not been end-to-end validated.
 
 | Provider | Sign-in | Downloads | Uploads |
 |---|---|---|---|
 | GitHub.com | GitHub App Device Flow | Fixed branch snapshot | One conditional commit, rejected if the target head changed |
-| GitLab.com / compatible self-managed (17.9+, Device Grant enabled) | Public OAuth application Device Flow | Fixed branch snapshot | One conditional fast-forward to the target branch via Git over HTTPS; no staging branch or MR. See the desktop and mobile requirements below. |
+| GitLab.com / compatible self-managed (17.9+, Device Grant enabled) | Device Flow with an application ID registered on that instance | Fixed branch snapshot | One conditional fast-forward to the target branch via Git over HTTPS; no staging branch or MR. See the desktop and mobile requirements below. |
+
+**连接器文档 / Connector docs:** [目录](<docs/README.md>) · [GitHub.com](<docs/github.md>) · [GitLab](<docs/gitlab.md>) · [共享同步引擎](<docs/sync-engine.md>)。
 
 ## Install a local build
 
@@ -36,7 +38,7 @@ Create a dedicated private repository on the forge and enter its repository path
 
 ### GitLab
 
-1. [Register an OAuth application](https://docs.gitlab.com/integration/oauth_provider/) on the exact GitLab instance. Make it public (**Confidential** unchecked) and enable the device grant if the instance makes it configurable. For read/write, enable **`api` and `write_repository`**; read-only uses `read_api`. `api` is a broad scope: use a dedicated account with limited project access if appropriate.
+1. Use the public **Application ID** of an OAuth application [registered on the exact GitLab instance](https://docs.gitlab.com/integration/oauth_provider/), with **Confidential** unchecked. Device Flow still needs an application ID; the plugin does not bundle one for GitLab.com or any self-managed instance. An instance administrator or group owner can register once for a team, rather than each user registering separately. Users still authorize with their own accounts. For read/write, allow **`api` and `write_repository`**; read-only uses `read_api`. `api` is broad: use an account with limited project access where appropriate. See the [GitLab connector FAQ](<docs/gitlab.md#启用-device-flow-后可不可以直接登录>).
 2. Enter the public **Application ID**, `group/subgroup/project`, the instance's HTTPS root (including any deployment subpath), and the target branch. Choose a private repository and a branch your account is [allowed to push to](https://docs.gitlab.com/user/project/repository/branches/protected/). GitLab still enforces branch protection, push rules and hooks; the plugin does not change them or fall back to a merge request. Prefer a dedicated sync branch if your main branch requires review.
 3. Click **保存并授权** (Save and authorize), complete the device-code flow, then confirm the sync preview. GitLab read/write connections from older builds must do this again to grant `write_repository` and approve direct pushes. The upgrade preserves your existing baseline and pending transactions. Check your GitLab profile's **Commit email**: your display name and that configured email become part of Git history. Choose GitLab's private commit email if you do not want your personal address recorded.
 
