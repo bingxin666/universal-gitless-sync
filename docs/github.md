@@ -4,10 +4,27 @@
 
 这个连接器只支持 `github.com`，不支持 GitHub Enterprise Server 自托管地址。它用 GitHub App 的 **用户访问令牌**读写，不是用 App 私钥签发安装令牌。
 
-## 配置与授权
+## 注册 GitHub App：表单怎么填
 
-1. [注册 GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)，开启 **Device Flow**，建议保留用户令牌到期设置。设备授权本身不需要回调服务或 Webhook。如果你是插件发行者，希望其他账号也能安装此 App，选择 **Any account**。
-2. 在 App 的仓库权限里设置 **Contents: Read-only**（仅下载）或 **Contents: Read and write**（上传）。把 App 安装到目标账号或组织，尽量只选用于同步的仓库。**安装 App** 决定它能碰哪些仓库；**用户授权**决定它以谁的身份操作。能够访问的范围是 App 安装权限与用户权限的交集。组织要求批准时，先完成批准。
+打开 [New GitHub App](https://github.com/settings/apps/new)（不是 OAuth Apps），按下表创建供插件用户安装的 App。若只想自行测试，可以把安装范围改为 **Only on this account**。
+
+| 字段 | 建议值 |
+| --- | --- |
+| GitHub App name | `Universal Gitless Sync`。如果名称已占用，用 `Universal Gitless Sync by Bingxin`。 |
+| Description | `OAuth-only Obsidian vault sync with a selected private GitHub repository. No Git install or hosted relay required.` |
+| Homepage URL | `https://github.com/bingxin666/universal-gitless-sync`。这是插件源码主页，不是笔记同步仓库。 |
+| Enable Device Flow | **勾选**。保留 **Expire user authorization tokens**；若在 Optional Features 设置，保持 **User-to-server token expiration** 为 Opt-in。 |
+| Callback URL / Setup URL | 都留空。不勾选 **Request user authorization (OAuth) during installation** 或 **Redirect on update**；在插件中单独启动设备授权。 |
+| Webhook / Subscribe to events | 取消勾选 **Active**，不订阅事件，不需要 Webhook URL 或密钥。 |
+| Repository permissions | **Contents: Read and write**；**Metadata** 保持默认 **Read-only**。其余仓库权限、组织权限和账号权限不启用。 |
+| Where can this GitHub App be installed? | **Any account**，这样别人能把 App 装到自己的账号或组织。安装时仍可只给指定仓库授权。 |
+
+创建后，在 App 设置的 **Display information → Upload a logo** 上传 [App Logo](<assets/github-app-logo.png>)（200 × 200 PNG），点击 **Set new avatar**；**Badge background color** 可用 `#100346`。然后在 App 设置复制公开的 **Client ID**（不是数字 **App ID**）。此设备授权方案不需要生成 Client Secret 或私钥。
+
+## 安装与授权
+
+1. 在 GitHub App 的 **Install App** 中安装，选 **Only select repositories**，只勾选一个专用的**私有 Vault 仓库**。公开的插件源码仓库只用作主页，不是上传笔记的目标。
+2. **安装 App** 决定它可访问哪些仓库；**用户 OAuth 授权**决定它以谁的身份操作。有效权限是 App 安装范围与用户权限的交集。组织要求批准时，请先完成批准。
 3. 在插件填 `owner/repo`、目标分支（例如 `main`）、目录（默认 `vault`）及 App 的公开 **Client ID**，不是数字 **App ID**。选择访问模式，点「保存并授权」，在 GitHub 页面输入设备码并授权，最后确认同步预览。
 
 **发行者可以预填什么？** 只需预填自己 GitHub App 的公开 Client ID；不需要把 Client Secret、App 私钥、用户令牌或 PAT 发给用户。用户仍要安装 App 并登录授权。**当前版本仍需手动填 ID**；若用有写权限的同一个 App 选择插件「只读」，插件会禁止上传，但不会把该令牌的 App 权限降成只读。

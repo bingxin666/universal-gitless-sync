@@ -2,7 +2,9 @@
 
 [连接器目录](<README.md>) · [共享同步引擎](<sync-engine.md>)
 
-GitLab.com 与兼容的自托管实例使用相同的连接器。**能登录不等于能推送**：设备授权需要目标实例认识的 OAuth 应用；写入还取决于令牌权限、分支规则、Git 服务和运行平台。
+**GitLab 必须自备 Client ID。** 无论连接 GitLab.com 还是自托管实例，本插件都不预填 Client ID，也不复用 `glab` 或其他应用的身份。请填写目标实例上为本插件配置的公开 **Application ID**；如果团队已经注册了合适的应用，成员共用该 ID 并各自授权，不用重复注册。只读也需要 ID，不需要 PAT 或 Client Secret。
+
+GitLab.com 与兼容的自托管实例使用相同的连接器。**能登录不等于能推送**：写入还取决于令牌权限、分支规则、Git 服务和运行平台。
 
 ## 启用 Device Flow 后可不可以直接登录？
 
@@ -14,9 +16,15 @@ GitLab.com 与兼容的自托管实例使用相同的连接器。**能登录不�
 | 自托管 GitLab | 管理员在该实例注册一个实例级应用，或有权限的群组 Owner 注册适用的群组应用，把公开 **Application ID** 发给使用者 | 不用每人注册；各自在浏览器登录并授权，分别获得自己的令牌 |
 | 只开了 Device Flow、没有应用 ID | 先注册或取得这台实例上的应用 ID；改用只读也仍然需要 ID | 不能跳过此步骤 |
 
-如果发行者不提供 GitLab.com 的应用 ID，GitLab.com 就是「使用自备应用」连接，不是「只填仓库就能登录」。自托管同样按实例配置，但可由团队统一准备。
+第一次连接时，除了仓库路径还要填应用 ID。后续同一实例的团队成员可沿用统一配置的公开 ID，不共用用户令牌。
 
-GitLab 官方 CLI `glab` 能直接连 GitLab.com，是因为[它预置了自己的 OAuth 应用](https://docs.gitlab.com/cli/authentication/#oauth-gitlabcom)，不是 GitLab 给所有第三方开放了默认身份。此插件不借用 `glab` 等其他产品的应用 ID；GitHub App 的 ID 或另一台 GitLab 实例的 ID 也不能代用。
+### 为什么 `glab` 在自托管上也能登录？
+
+- **GitLab.com：** [`glab` 内置自己的 OAuth Client ID](https://docs.gitlab.com/cli/authentication/#oauth-gitlabcom)，所以用户不必填 ID。
+- **自托管 / Dedicated：** [`glab` 支持用为该主机配置的应用 ID 走 Web 或 Device OAuth](https://docs.gitlab.com/cli/authentication/#oauth-gitlab-self-managed-gitlab-dedicated)。管理员可以注册一次，把公开 ID 预配到各客户端或发给用户，用户不必各自注册。**从 GitLab 19.6 起，服务端还会为 `glab` 等指定的官方工具预置应用**，与 GitLab.com 上对应工具使用相同的 Client ID。预置应用可以被管理员删除；删除后不会自动恢复。见 [GitLab 官方预置应用说明](https://docs.gitlab.com/integration/oauth_provider/#gitlab-provided-applications)。
+- **服务端预置不等于 CLI 已自动选用。** 截至 2026-11-29，[发行版 `glab v1.131.0`](https://gitlab.com/gitlab-org/cli/-/blob/v1.131.0/internal/oauth2/config.go) 在自托管仍读取按主机配置的 `client_id`；[自动选用预置 ID 的 CLI 变更 !4337](https://gitlab.com/gitlab-org/cli/-/merge_requests/4337) 当时尚未合并。即使支持自动选用，请求仍带 `client_id`，用户仍需授权。
+
+这是给官方工具预注册应用，不是给第三方提供通用身份。Universal Gitless Sync 不借用 `glab` 的 Client ID，也不复用它的登录；应使用目标实例上已为本插件配置的应用。GitHub App 的 ID 或仅在另一 GitLab 实例上注册的自定义 ID 不能代用。
 
 GitLab 的 `/oauth/register` 也不是此用途的替代品：当前[官方动态注册实现](https://github.com/gitlabhq/gitlabhq/blob/master/app/controllers/oauth/dynamic_registrations_controller.rb)只为 MCP 注册 `mcp` / `mcp_orbit` 作用域，并返回授权码 + PKCE 配置，不会自动签发插件所需的 `api` / `read_api` / `write_repository` 授权。只换成 PKCE 同样不能消除注册要求。
 

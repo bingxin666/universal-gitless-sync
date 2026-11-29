@@ -9,7 +9,7 @@ OAuth-only vault sync for Obsidian. It supports **GitHub.com and compatible GitL
 | Provider | Sign-in | Downloads | Uploads |
 |---|---|---|---|
 | GitHub.com | GitHub App Device Flow | Fixed branch snapshot | One conditional commit, rejected if the target head changed |
-| GitLab.com / compatible self-managed (17.9+, Device Grant enabled) | Device Flow with an application ID registered on that instance | Fixed branch snapshot | One conditional fast-forward to the target branch via Git over HTTPS; no staging branch or MR. See the desktop and mobile requirements below. |
+| GitLab.com / compatible self-managed (17.9+, Device Grant enabled) | Device Flow — **bring your own Client ID** for that instance | Fixed branch snapshot | One conditional fast-forward to the target branch via Git over HTTPS; no staging branch or MR. See the desktop and mobile requirements below. |
 
 **连接器文档 / Connector docs:** [目录](<docs/README.md>) · [GitHub.com](<docs/github.md>) · [GitLab](<docs/gitlab.md>) · [共享同步引擎](<docs/sync-engine.md>)。
 
@@ -32,13 +32,13 @@ Create a dedicated private repository on the forge and enter its repository path
 
 ### GitHub.com
 
-1. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app). Enable **Device Flow** and user access-token expiration. You do not need a callback URL, webhook, or client secret for this flow.
+1. Follow the [GitHub App registration guide](<docs/github.md>). Enable **Device Flow** and user access-token expiration. You do not need a callback URL, webhook, or client secret for this flow.
 2. Give the App repository **Contents: Read & write** for uploads (read-only for import) and install it on **only** the intended repository. The OAuth session has the intersection of the App's installation permissions and your account's access. If the owner requires approval, complete that first.
 3. In plugin settings, enter the App's public **Client ID** (not its numeric App ID) and the `owner/repo` path. Choose the access mode. Click **保存并授权** (Save and authorize). In the browser, enter the shown code and approve, then return to Obsidian.
 
 ### GitLab
 
-1. Use the public **Application ID** of an OAuth application [registered on the exact GitLab instance](https://docs.gitlab.com/integration/oauth_provider/), with **Confidential** unchecked. Device Flow still needs an application ID; the plugin does not bundle one for GitLab.com or any self-managed instance. An instance administrator or group owner can register once for a team, rather than each user registering separately. Users still authorize with their own accounts. For read/write, allow **`api` and `write_repository`**; read-only uses `read_api`. `api` is broad: use an account with limited project access where appropriate. See the [GitLab connector FAQ](<docs/gitlab.md#启用-device-flow-后可不可以直接登录>).
+1. **Bring your own Client ID (GitLab.com and self-managed).** Use the public **Application ID** of a public OAuth application [registered on the exact GitLab instance](https://docs.gitlab.com/integration/oauth_provider/) for this plugin. Clear **Confidential** and allow the device grant if the instance exposes that option. There is no built-in ID or `glab` fallback, even in read-only mode. A team can share its application ID; each user authorizes with their own account. Allow **`api` and `write_repository`** for read/write or **`read_api`** for read-only. `api` is broad: use an account with limited project access where appropriate. See the [GitLab connector FAQ](<docs/gitlab.md#启用-device-flow-后可不可以直接登录>).
 2. Enter the public **Application ID**, `group/subgroup/project`, the instance's HTTPS root (including any deployment subpath), and the target branch. Choose a private repository and a branch your account is [allowed to push to](https://docs.gitlab.com/user/project/repository/branches/protected/). GitLab still enforces branch protection, push rules and hooks; the plugin does not change them or fall back to a merge request. Prefer a dedicated sync branch if your main branch requires review.
 3. Click **保存并授权** (Save and authorize), complete the device-code flow, then confirm the sync preview. GitLab read/write connections from older builds must do this again to grant `write_repository` and approve direct pushes. The upgrade preserves your existing baseline and pending transactions. Check your GitLab profile's **Commit email**: your display name and that configured email become part of Git history. Choose GitLab's private commit email if you do not want your personal address recorded.
 
