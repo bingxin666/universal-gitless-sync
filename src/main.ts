@@ -7,7 +7,7 @@ import type { ApplyResult, ForegroundSyncResult, Pending, SyncPlan } from "./eng
 import { MAX_BATCH_FILES, SyncError } from "./model";
 import type { Connection, EmptyRemote } from "./model";
 import { createSyncRepository } from "./repository";
-import { DEFAULT_DRAFT, inManagedScope, readDraft, validateConnection } from "./safety";
+import { DEFAULT_DRAFT, DEFAULT_GITHUB_CLIENT_ID, inManagedScope, readDraft, validateConnection } from "./safety";
 import { DEFAULT_QUIET_MS, ForegroundScheduler } from "./scheduler";
 import type { ForegroundJob, ForegroundResult } from "./scheduler";
 import type { ConnectionDraft } from "./safety";
@@ -534,10 +534,21 @@ class SyncSettings extends PluginSettingTab {
     new Setting(root).setName(PLUGIN_NAME).setHeading();
     root.createEl("p", { text: "仅支持 GitHub.com 和支持 Device Flow 的 GitLab。不接受 PAT、密码或 Client Secret。连接配置、OAuth 凭据和恢复日志不随 Vault 同步。" });
     const draft = { ...this.plugin.draft };
+    // GitHub's saved origin is not a suggested GitLab instance when switching the form.
+    if (draft.provider === "github") draft.baseUrl = DEFAULT_DRAFT.baseUrl;
+    const clientIds = { github: DEFAULT_GITHUB_CLIENT_ID, gitlab: "" };
+    let updateClientIdField: (() => void) | undefined;
     new Setting(root).setName("服务平台").addDropdown(dropdown => dropdown
       .addOption("github", "GitHub.com").addOption("gitlab", "GitLab")
-      .setValue(draft.provider).onChange(value => { draft.provider = value === "gitlab" ? "gitlab" : "github";
-        instance.settingEl.toggle(draft.provider === "gitlab"); }));
+      .setValue(draft.provider).onChange(value => {
+        const provider = value === "gitlab" ? "gitlab" : "github";
+        if (provider === draft.provider) return;
+        clientIds[draft.provider] = draft.clientId;
+        draft.provider = provider;
+        draft.clientId = clientIds[provider];
+        instance.settingEl.toggle(provider === "gitlab");
+        updateClientIdField?.();
+      }));
     const instance = new Setting(root).setName("GitLab 实例地址")
       .setDesc("可填 HTTPS 部署子路径，不含 /api/v4。GitLab.com 请用桌面端直推；手机可用只读模式。")
       .addText(text => text.setPlaceholder("https://gitlab.com").setValue(draft.baseUrl).onChange(v => { draft.baseUrl = v; }));
@@ -548,8 +559,18 @@ class SyncSettings extends PluginSettingTab {
       .addText(text => text.setValue(draft.branch).onChange(v => { draft.branch = v; }));
     new Setting(root).setName("仓库目录").setDesc("Vault 根映射到此相对目录。留空表示仓库根，默认 vault。")
       .addText(text => text.setValue(draft.prefix).onChange(v => { draft.prefix = v; }));
-    new Setting(root).setName("OAuth Client ID").setDesc("仅填公开的应用标识。GitHub 使用启用了 Device Flow 的 GitHub App；GitLab 使用允许 device_code 的非机密应用。")
-      .addText(text => text.setValue(draft.clientId).onChange(v => { draft.clientId = v; }));
+    const clientId = new Setting(root).setName("OAuth Client ID");
+    clientId.addText(text => {
+      updateClientIdField = () => {
+        const github = draft.provider === "github";
+        clientId.setDesc(github
+          ? "默认使用项目的 GitHub App。可填写自建 App 的公开 Client ID；留空恢复默认。"
+          : "请自备此 GitLab 实例允许设备授权的非机密应用，只填写公开的 Application ID。");
+        text.setPlaceholder(github ? DEFAULT_GITHUB_CLIENT_ID : "GitLab Application ID").setValue(draft.clientId);
+      };
+      updateClientIdField();
+      text.onChange(v => { draft.clientId = v; });
+    });
     new Setting(root).setName("访问模式").setDesc("GitLab 条件直推需 api 和 write_repository，并要求账号有目标分支的直推权限；只读仅请求 read_api。公开仓库禁止上传。")
       .addDropdown(d => d.addOption("write", "读写（直接同步到目标分支）").addOption("read", "只读")
         .setValue(draft.access).onChange(v => { draft.access = v === "read" ? "read" : "write"; }));

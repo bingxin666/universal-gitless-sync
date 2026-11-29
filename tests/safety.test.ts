@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { assertNoPathAliases, blobOid, canonicalGitLabBase, DEFAULT_DRAFT, inManagedScope, isLfsPointer,
-  isPortablePath, randomId, readDraft, repositoryPath, validateConnection } from "../src/safety";
+import { assertNoPathAliases, blobOid, canonicalGitLabBase, DEFAULT_DRAFT, DEFAULT_GITHUB_CLIENT_ID,
+  inManagedScope, isLfsPointer, isPortablePath, randomId, readDraft, repositoryPath, validateConnection } from "../src/safety";
 
 function draft() { return { ...DEFAULT_DRAFT, repository: "alice/private", clientId: "Iv1.example".replace(".", "-") }; }
 
@@ -22,6 +22,26 @@ describe("connection validation", () => {
     "rejects ambiguous ref %s", branch => expect(() => validateConnection({ ...draft(), branch })).toThrow());
   it("does not accept persisted extra fields", () => {
     expect(readDraft({ provider: "unknown", token: "extra" })).toEqual(DEFAULT_DRAFT);
+  });
+  it("prefills GitHub for new installs and earlier drafts with a missing or blank client ID", () => {
+    expect(readDraft(null).clientId).toBe(DEFAULT_GITHUB_CLIENT_ID);
+    expect(readDraft({ provider: "github" }).clientId).toBe(DEFAULT_GITHUB_CLIENT_ID);
+    expect(readDraft({ provider: "github", clientId: "  " }).clientId).toBe(DEFAULT_GITHUB_CLIENT_ID);
+    expect(validateConnection({ ...draft(), clientId: "" }).clientId).toBe(DEFAULT_GITHUB_CLIENT_ID);
+  });
+  it("preserves an explicit GitHub App Client ID and never silently replaces a malformed override", () => {
+    const saved = readDraft({ ...draft(), clientId: "  Iv1.custom-app  " });
+    expect(saved.clientId).toBe("Iv1.custom-app");
+    expect(validateConnection(saved).clientId).toBe("Iv1.custom-app");
+    expect(() => validateConnection({ ...saved, clientId: "not valid" })).toThrow(/GitHub App/);
+  });
+  it.each(["read", "write"] as const)("requires a separate GitLab Client ID in %s mode", access => {
+    const saved = readDraft({ provider: "gitlab", repository: "group/notes", access });
+    expect(saved.clientId).toBe("");
+    expect(() => validateConnection(saved)).toThrow(/GitLab.*Application ID/);
+    expect(readDraft({ ...saved, clientId: DEFAULT_GITHUB_CLIENT_ID }).clientId).toBe("");
+    expect(() => validateConnection({ ...saved, clientId: DEFAULT_GITHUB_CLIENT_ID })).toThrow(/GitLab.*Application ID/);
+    expect(validateConnection({ ...saved, clientId: "team-application" }).clientId).toBe("team-application");
   });
 });
 

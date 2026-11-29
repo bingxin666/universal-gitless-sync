@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App, PluginManifest } from "obsidian";
 import type { ApplyResult, Pending, SyncPlan } from "../src/engine";
 import { SyncError } from "../src/model";
-import { DEFAULT_DRAFT, validateConnection } from "../src/safety";
+import { DEFAULT_DRAFT, DEFAULT_GITHUB_CLIENT_ID, validateConnection } from "../src/safety";
 import type { ConnectionDraft } from "../src/safety";
 import { DEFAULT_QUIET_MS } from "../src/scheduler";
 import { bindingKeys } from "../src/storage";
@@ -147,29 +147,48 @@ const M = vi.hoisted(() => {
   }
 
   class TextField {
+    value = "";
+    private changed?: (value: string) => void;
     setPlaceholder(): this { return this; }
-    setValue(): this { return this; }
-    onChange(): this { return this; }
+    setValue(value: string): this { this.value = value; return this; }
+    onChange(run: (value: string) => void): this { this.changed = run; return this; }
+    edit(value: string): void { this.setValue(value); this.changed?.(value); }
   }
 
-  class Dropdown {
+  class Dropdown extends TextField {
     addOption(): this { return this; }
-    setValue(): this { return this; }
-    onChange(): this { return this; }
   }
 
+  const settingLog: Setting[] = [];
   class Setting {
     readonly settingEl = new Element("div");
     readonly controlEl = new Element("div");
     readonly infoEl = new Element("div");
-    constructor(readonly containerEl: Element) {}
-    setName(): this { return this; }
+    readonly buttons: Button[] = [];
+    name = "";
+    input?: TextField;
+    constructor(readonly containerEl: Element) { settingLog.push(this); }
+    setName(name: string): this { this.name = name; return this; }
     setDesc(): this { return this; }
     setHeading(): this { return this; }
-    addButton(configure: (button: Button) => void): this { configure(new Button()); return this; }
+    addButton(configure: (button: Button) => void): this {
+      const button = new Button();
+      this.buttons.push(button);
+      configure(button);
+      return this;
+    }
     addToggle(configure: (toggle: Toggle) => void): this { configure(new Toggle()); return this; }
-    addText(configure: (text: TextField) => void): this { configure(new TextField()); return this; }
-    addDropdown(configure: (dropdown: Dropdown) => void): this { configure(new Dropdown()); return this; }
+    addText(configure: (text: TextField) => void): this {
+      this.input = new TextField();
+      configure(this.input);
+      return this;
+    }
+    addDropdown(configure: (dropdown: Dropdown) => void): this {
+      const dropdown = new Dropdown();
+      this.input = dropdown;
+      configure(dropdown);
+      return this;
+    }
   }
 
   class PluginSettingTab {
@@ -340,6 +359,7 @@ const M = vi.hoisted(() => {
   function reset(): void {
     notices.length = 0;
     modalLog.length = 0;
+    settingLog.length = 0;
     tooltips.clear();
     writing.clear();
     slot.engine = null;
@@ -358,7 +378,7 @@ const M = vi.hoisted(() => {
   };
 
   return {
-    obsidian, reset, notices, modalLog, tooltips, writing, slot, scripts,
+    obsidian, reset, notices, modalLog, settingLog, tooltips, writing, slot, scripts,
     TFolder, TFile, Element, FakeEngine, FakeAuth, FakeVault, FakeTransport,
   };
 });
@@ -1061,6 +1081,58 @@ describe("pending write retention", () => {
     expect(host.engine().calls).toHaveLength(afterFailure);
     await host.advance(2_000);
     expect(host.engine().calls.length).toBeGreaterThan(afterFailure);
+  });
+});
+
+describe("connection settings", () => {
+  function controls(host: Host) {
+    const start = M.settingLog.length;
+    const tab = host.plugin.settingsTab;
+    if (!tab) throw new Error("settings tab is missing");
+    tab.display();
+    const settings = M.settingLog.slice(start);
+    const input = (name: string) => settings.find(setting => setting.name === name)?.input;
+    const provider = input("服务平台"), clientId = input("OAuth Client ID"), instance = input("GitLab 实例地址");
+    const saveAndAuthorize = settings.flatMap(setting => setting.buttons).find(button => button.text === "保存并授权")?.click;
+    if (!provider || !clientId || !instance || !saveAndAuthorize) throw new Error("connection controls are missing");
+    return { provider, clientId, instance, saveAndAuthorize };
+  }
+
+  it("prefills GitHub for a previously blank draft and authorizes only after the user clicks", async () => {
+    const host = await boot({ draft: { clientId: "" }, credentials: false });
+    await host.ready();
+    const form = controls(host);
+    expect(form.clientId.value).toBe(DEFAULT_GITHUB_CLIENT_ID);
+    expect(host.auth().authorizeCalls).toBe(0);
+
+    form.saveAndAuthorize();
+    await host.settle();
+    expect(host.auth().connection).toMatchObject({ provider: "github", clientId: DEFAULT_GITHUB_CLIENT_ID });
+    expect(host.auth().authorizeCalls).toBe(1);
+  });
+
+  it("keeps each platform's Client ID separate while editing the form", async () => {
+    const host = await boot({ draft: { baseUrl: "https://github.com" }, credentials: false });
+    await host.ready();
+    const form = controls(host);
+    expect(form.clientId.value).toBe(BASE_DRAFT.clientId);
+    form.provider.edit("gitlab");
+    expect(form.instance.value).toBe("https://gitlab.com");
+    expect(form.clientId.value).toBe("");
+    form.saveAndAuthorize();
+    await host.settle();
+    expect(host.plugin.draft.provider).toBe("github");
+    expect(host.auth().authorizeCalls).toBe(0);
+
+    form.clientId.edit("team-gitlab-app");
+    form.provider.edit("github");
+    expect(form.clientId.value).toBe(BASE_DRAFT.clientId);
+    form.provider.edit("gitlab");
+    expect(form.clientId.value).toBe("team-gitlab-app");
+    form.saveAndAuthorize();
+    await host.settle();
+    expect(host.auth().connection).toMatchObject({ provider: "gitlab", clientId: "team-gitlab-app" });
+    expect(host.auth().authorizeCalls).toBe(1);
   });
 });
 

@@ -13,18 +13,30 @@ export interface ConnectionDraft {
   access: AccessMode;
 }
 
+// Public identifier for https://github.com/apps/universal-gitless-sync. Not a secret.
+export const DEFAULT_GITHUB_CLIENT_ID = "Iv23liciWZKJtfLoEgiI";
+
 export const DEFAULT_DRAFT: ConnectionDraft = {
   provider: "github", baseUrl: "https://gitlab.com", repository: "", branch: "main",
-  prefix: "vault", clientId: "", access: "write",
+  prefix: "vault", clientId: DEFAULT_GITHUB_CLIENT_ID, access: "write",
 };
+
+function clientIdFor(provider: ProviderId, value: string): string {
+  const explicit = value.trim();
+  if (provider === "github") return explicit || DEFAULT_GITHUB_CLIENT_ID;
+  // Never carry the bundled GitHub identity into a GitLab connection.
+  return explicit === DEFAULT_GITHUB_CLIENT_ID ? "" : explicit;
+}
 
 export function readDraft(value: unknown): ConnectionDraft {
   const d = value && typeof value === "object" ? value as Record<string, unknown> : {};
-  const field = (key: "baseUrl" | "repository" | "branch" | "prefix" | "clientId") =>
+  const provider = d.provider === "gitlab" ? "gitlab" : "github";
+  const field = (key: "baseUrl" | "repository" | "branch" | "prefix") =>
     typeof d[key] === "string" ? d[key] : DEFAULT_DRAFT[key];
-  return { provider: d.provider === "gitlab" ? "gitlab" : "github", access: d.access === "read" ? "read" : "write",
+  const clientId = clientIdFor(provider, typeof d.clientId === "string" ? d.clientId : "");
+  return { provider, access: d.access === "read" ? "read" : "write",
     baseUrl: field("baseUrl"), repository: field("repository"), branch: field("branch"),
-    prefix: field("prefix"), clientId: field("clientId") };
+    prefix: field("prefix"), clientId };
 }
 
 export function canonicalGitLabBase(value: string): string {
@@ -60,8 +72,12 @@ export function validateConnection(d: ConnectionDraft): Connection {
   if (prefix && (!isPortablePath(prefix) || prefix.split("/").some(p => p.startsWith(".")))) {
     throw new SyncError("config", "仓库内目录必须是正常相对路径，留空表示仓库根目录。");
   }
-  const clientId = d.clientId.trim();
-  if (!/^[A-Za-z0-9_.-]{4,256}$/.test(clientId)) throw new SyncError("config", "请配置 OAuth 应用公开的 Client ID。");
+  const clientId = clientIdFor(d.provider, d.clientId);
+  if (!/^[A-Za-z0-9_.-]{4,256}$/.test(clientId)) {
+    throw new SyncError("config", d.provider === "gitlab"
+      ? "请填写目标 GitLab 实例的公开 Application ID。"
+      : "请填写有效的 GitHub App 公开 Client ID，或留空使用默认应用。");
+  }
   let baseUrl: string;
   try { baseUrl = d.provider === "github" ? "https://github.com" : canonicalGitLabBase(d.baseUrl); }
   catch (error) {

@@ -4,11 +4,11 @@ OAuth-only vault sync for Obsidian. It supports **GitHub.com and compatible GitL
 
 > **开发预览版**：GitHub 和 GitLab 都能在目标分支没有变化时合批直推，不需要 PAT、Client Secret 或手动 MR。GitLab 读写用户升级后需重新授权、确认同步范围；旧基线和未确认写入会保留。先用专用私有仓库和测试 Vault。GitLab.com 移动端直推不支持；桌面已跑通本地 Git 协议测试，真实私有 GitLab 写入仍待验收。
 
-> **Preview release.** Start with a test vault and dedicated private repository, and back up both ends. Use an OAuth application you control or one your organization has set up for this plugin. The plugin never asks for a PAT, password, or client secret. Live private-repository writes and mobile Obsidian have not been end-to-end validated.
+> **Preview release.** Start with a test vault and dedicated private repository, and back up both ends. The plugin never asks for a PAT, password, or client secret. Live private-repository writes and mobile Obsidian have not been end-to-end validated.
 
 | Provider | Sign-in | Downloads | Uploads |
 |---|---|---|---|
-| GitHub.com | GitHub App Device Flow | Fixed branch snapshot | One conditional commit, rejected if the target head changed |
+| GitHub.com | Device Flow with the bundled GitHub App Client ID (overridable) | Fixed branch snapshot | One conditional commit, rejected if the target head changed |
 | GitLab.com / compatible self-managed (17.9+, Device Grant enabled) | Device Flow — **bring your own Client ID** for that instance | Fixed branch snapshot | One conditional fast-forward to the target branch via Git over HTTPS; no staging branch or MR. See the desktop and mobile requirements below. |
 
 **连接器文档 / Connector docs:** [目录](<docs/README.md>) · [GitHub.com](<docs/github.md>) · [GitLab](<docs/gitlab.md>) · [共享同步引擎](<docs/sync-engine.md>)。
@@ -32,9 +32,9 @@ Create a dedicated private repository on the forge and enter its repository path
 
 ### GitHub.com
 
-1. Follow the [GitHub App registration guide](<docs/github.md>). Enable **Device Flow** and user access-token expiration. You do not need a callback URL, webhook, or client secret for this flow.
-2. Give the App repository **Contents: Read & write** for uploads (read-only for import) and install it on **only** the intended repository. The OAuth session has the intersection of the App's installation permissions and your account's access. If the owner requires approval, complete that first.
-3. In plugin settings, enter the App's public **Client ID** (not its numeric App ID) and the `owner/repo` path. Choose the access mode. Click **保存并授权** (Save and authorize). In the browser, enter the shown code and approve, then return to Obsidian.
+1. [Install the Universal Gitless Sync GitHub App](https://github.com/apps/universal-gitless-sync/installations/new) and choose **Only select repositories**. Select your private sync repository, not this public source repository. The session is limited by both the App installation and your own permissions. Complete any required organization approval first.
+2. In the plugin, enter `owner/repo` and the target branch. The project App's public **Client ID** is prefilled; leave it as is unless you use your own App. Click **保存并授权** (Save and authorize), then enter the displayed code on GitHub and approve the request.
+3. To use your own App instead, follow the [GitHub App registration guide](<docs/github.md>). Use its public Client ID (not the numeric App ID). Clear the field to restore the default. The plugin's read-only setting prevents uploads but does not narrow the bundled App's token permissions; use a custom App with **Contents: Read-only** if you need a platform-level read-only grant.
 
 ### GitLab
 

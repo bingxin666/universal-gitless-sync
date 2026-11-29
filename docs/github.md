@@ -4,7 +4,9 @@
 
 这个连接器只支持 `github.com`，不支持 GitHub Enterprise Server 自托管地址。它用 GitHub App 的 **用户访问令牌**读写，不是用 App 私钥签发安装令牌。
 
-## 注册 GitHub App：表单怎么填
+**普通用户无需注册 App。** 插件已预填 [Universal Gitless Sync GitHub App](https://github.com/apps/universal-gitless-sync) 的公开 Client ID。安装 App 到自己的私有同步仓库，然后在 Obsidian 中授权即可。如果想用自己的 App，才需要按下方步骤注册并覆盖默认 ID。
+
+## 可选：注册自己的 GitHub App
 
 打开 [New GitHub App](https://github.com/settings/apps/new)（不是 OAuth Apps），按下表创建供插件用户安装的 App。若只想自行测试，可以把安装范围改为 **Only on this account**。
 
@@ -23,11 +25,11 @@
 
 ## 安装与授权
 
-1. 在 GitHub App 的 **Install App** 中安装，选 **Only select repositories**，只勾选一个专用的**私有 Vault 仓库**。公开的插件源码仓库只用作主页，不是上传笔记的目标。
+1. [安装 Universal Gitless Sync GitHub App](https://github.com/apps/universal-gitless-sync/installations/new)，选 **Only select repositories**，只勾选一个专用的**私有 Vault 仓库**。如果用自己的 App，在它的 **Install App** 页面安装。公开的插件源码仓库只用作主页，不是上传笔记的目标。
 2. **安装 App** 决定它可访问哪些仓库；**用户 OAuth 授权**决定它以谁的身份操作。有效权限是 App 安装范围与用户权限的交集。组织要求批准时，请先完成批准。
-3. 在插件填 `owner/repo`、目标分支（例如 `main`）、目录（默认 `vault`）及 App 的公开 **Client ID**，不是数字 **App ID**。选择访问模式，点「保存并授权」，在 GitHub 页面输入设备码并授权，最后确认同步预览。
+3. 在插件选 GitHub.com，填 `owner/repo`、目标分支（例如 `main`）及目录（默认 `vault`），保留预填 Client ID。使用自建 App 时才覆盖它；清空字段会恢复内置默认值。选择访问模式，点「保存并授权」，在 GitHub 页面输入设备码并授权，最后确认同步预览。
 
-**发行者可以预填什么？** 只需预填自己 GitHub App 的公开 Client ID；不需要把 Client Secret、App 私钥、用户令牌或 PAT 发给用户。用户仍要安装 App 并登录授权。**当前版本仍需手动填 ID**；若用有写权限的同一个 App 选择插件「只读」，插件会禁止上传，但不会把该令牌的 App 权限降成只读。
+**只读模式**会禁止插件上传，但不会削减这个 App 的令牌权限。若希望平台本身也只授予读权限，请使用自己的 **Contents: Read-only** GitHub App。
 
 授权请求通过固定的 `github.com/login/device/code` 和 `github.com/login/oauth/access_token`。Device Flow 的启动、令牌轮询和刷新不发送 Client Secret；仓库访问只走 `api.github.com`，用 `Authorization: Bearer`。流程和存储见 [共享同步引擎](sync-engine.md#授权与本地状态)。
 

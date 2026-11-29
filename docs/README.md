@@ -4,7 +4,7 @@
 
 | 文档 | 从哪里读 | 怎么写 | 用户从哪里拿到 Client ID |
 | --- | --- | --- | --- |
-| [GitHub.com](<github.md>) | GitHub REST：分支 → 提交 → 树 → 文件对象 | GraphQL `createCommitOnBranch(expectedHeadOid)`，由 GitHub 构造提交 | 当前手动填 GitHub App 的公开 Client ID；发行者注册自己的 App 后可预填 |
+| [GitHub.com](<github.md>) | GitHub REST：分支 → 提交 → 树 → 文件对象 | GraphQL `createCommitOnBranch(expectedHeadOid)`，由 GitHub 构造提交 | 内置项目 GitHub App 的公开 Client ID；可手动替换 |
 | [GitLab.com / 自托管 GitLab](<gitlab.md>) | GitLab REST：项目 → 分支 → 固定提交的目录树及文件对象 | 插件构造 Git commit，经 Smart HTTP 条件快进 | **自备 Client ID**：填目标实例上的公开 Application ID；团队可统一注册，成员分别授权 |
 
 - [共享同步引擎](<sync-engine.md>)：目录映射、本地基线、停更合批、冲突及断线恢复。这里也区分了 OAuth 授权、仓库权限和首次同步确认。
